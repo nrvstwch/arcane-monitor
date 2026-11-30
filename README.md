@@ -25,7 +25,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\ArcaneMonitor.ps1
   - **Arcane**: the original look, with spinning rune rings, glows and twinkling stars
   - **Eldritch**: adds a rotating hexagram seal, rising rune embers, motes that orbit faster the harder each part works,
     breathing glows, a circling border and an oracle line that comments on the machine's state
-  - Set it from the command line with `-Mysticism 0..3`.
+  - **Fey**: whimsical. Pastel sparkles twirl upward, shooting stars cross, ripples pulse out of the gauges, gauges gently bob,
+    labels become "The Dreaming Mind" and "The Wishing Well", and the oracle adds fairy-tale omens
+  - **Wild Magic**: extreme. Glyph confetti flies in every direction (a third of it *over* the numbers), sparkle bursts go off,
+    meteors and ripples are everywhere, gauges wobble and cycle through the rainbow, the frame and text colour-cycle, and the
+    oracle babbles nonsense every few seconds. Uses about one CPU core, so pick a lower level while gaming.
+  - Set it from the command line with `-Mysticism 0..5`.
+- **Resize** by dragging any edge or corner. Everything scales together and keeps its proportions.
+  Right-click → *Reset size* restores the default. The size is remembered.
 - **Drag** anywhere to move it. The position is remembered.
 - **Right-click** for: Always on top, Start with Windows, Open stats folder, Close.
 - Only one copy runs at a time.
