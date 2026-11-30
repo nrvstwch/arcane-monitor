@@ -19,6 +19,13 @@ Double-click `Start-ArcaneMonitor.cmd`, or:
 powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\ArcaneMonitor.ps1
 ```
 
+- **Mysticism levels:** right-click → *Mysticism*, or **double-click** the widget to cycle. Your choice is remembered.
+  - **Mundane**: plain labels, no glow or animation
+  - **Veiled**: dim glow, static runes, faint stars
+  - **Arcane**: the original look, with spinning rune rings, glows and twinkling stars
+  - **Eldritch**: adds a rotating hexagram seal, rising rune embers, motes that orbit faster the harder each part works,
+    breathing glows, a circling border and an oracle line that comments on the machine's state
+  - Set it from the command line with `-Mysticism 0..3`.
 - **Drag** anywhere to move it. The position is remembered.
 - **Right-click** for: Always on top, Start with Windows, Open stats folder, Close.
 - Only one copy runs at a time.
