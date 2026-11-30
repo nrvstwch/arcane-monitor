@@ -1,0 +1,69 @@
+# Arcane Monitor
+
+A mystical, always-on-top hardware stats widget for **Windows 10 and Windows 11**.
+Pure PowerShell 5.1 + WPF, so there's nothing to install.
+
+Shows:
+- **Mind · cpu**: usage % (same counter as Task Manager), plus temperature if a sensor source is available
+- **Well · memory**: usage %, used / total GB
+- **The Eye(s) · gpu**: one gauge per graphics card (1, 2 or more) with usage % and VRAM used / total
+- **Embers · temperature**: CPU, each GPU, and the ACPI motherboard zone (`~`)
+- **Flux · disk**: read / write rate with a 60-second sparkline
+- **Ether · network**: down / up rate with a 60-second sparkline
+
+## Run it
+
+Double-click `Start-ArcaneMonitor.cmd`, or:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\ArcaneMonitor.ps1
+```
+
+- **Drag** anywhere to move it. The position is remembered.
+- **Right-click** for: Always on top, Start with Windows, Open stats folder, Close.
+- Only one copy runs at a time.
+- Start at sign-in from the command line: `.\ArcaneMonitor.ps1 -InstallStartup` (undo with `-UninstallStartup`).
+
+## Temperatures
+
+Windows has no built-in way to read the real CPU temperature; that needs a kernel driver.
+- **NVIDIA GPUs**: read automatically through `nvidia-smi` (installed with the driver).
+- **CPU and AMD/Intel GPUs**: run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor),
+  then turn on *Options → Remote Web Server → Run* (port 8085). The widget detects it within 30 s.
+- The `zone ~NN°` chip is the ACPI thermal zone. It's a motherboard reading, not the CPU.
+
+## Live data for scripts / Claude
+
+While the widget runs, every sample (~1 s) is written to:
+
+```
+%LOCALAPPDATA%\ArcaneMonitor\stats.json
+```
+
+To get one sample without the window (takes ~5 s):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\ArcaneMonitor.ps1 -Snapshot
+```
+
+JSON shape: `cpu{name,threads,usagePct,tempC,tempSource}`, `memory{usedBytes,totalBytes,usagePct}`,
+`disk{readBytesPerSec,writeBytesPerSec}`, `network{recvBytesPerSec,sentBytesPerSec}`,
+`gpus[{name,luid,usagePct,vramUsedBytes,vramTotalBytes,tempC,tempSource,powerW}]`, `thermalZonesC[]`, `sources{}`.
+
+## How it works (for editing)
+
+All the code is in `ArcaneMonitor.ps1`, in this order:
+1. **DXGI (C# via Add-Type)** lists the real GPUs with name, VRAM and **LUID**. Performance
+   counters identify GPUs only by LUID, which is how usage is matched to the right card
+   when there are two.
+2. **`$Collector`** runs in a background runspace and loops about once a second:
+   - `Get-Counter` for CPU, memory, disk, network, GPU memory and thermal zones
+   - `GPU Engine` is read with `PerformanceCounterCategory.ReadCategory()` and diffed between passes.
+     It has hundreds of per-process instances, and `Get-Counter` takes about 7 s on it.
+     GPU % = the busiest engine type per adapter, the same rule Task Manager uses.
+   - `nvidia-smi` and the optional LibreHardwareMonitor `data.json` for temperatures, matched to GPUs by name
+3. **WPF window** (XAML + code-built gauges). One timer applies new stats; a 25 fps timer eases the arcs.
+
+Gotchas: the file must stay **UTF-8 with BOM** (it contains runes and `°`, and PowerShell 5.1
+misreads UTF-8 without a BOM). PowerShell variable names are case-insensitive, so don't use `$g` and `$G`
+for different things. Counter names are the English ones; on a non-English Windows install they would need translating.
