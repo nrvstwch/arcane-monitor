@@ -25,7 +25,9 @@ param(
     [switch]$Snapshot,
     [switch]$InstallStartup,
     [switch]$UninstallStartup,
-    [ValidateRange(-1, 5)][int]$Mysticism = -1   # 0 Mundane, 1 Veiled, 2 Arcane, 3 Eldritch, 4 Fey, 5 Wild Magic (-1 = last used)
+    [ValidateRange(-1, 5)][int]$Mysticism = -1,  # 0 Mundane, 1 Veiled, 2 Arcane, 3 Eldritch, 4 Fey, 5 Wild Magic (-1 = last used)
+    [switch]$Horizontal,                         # start in the wide layout (omit = last used; the menu toggles it)
+    [switch]$Abstract                            # start with gauges morphing between chart types (omit = last used)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -433,7 +435,11 @@ if (-not ('ArcaneAspect' -as [type])) {
     <Canvas x:Name="Arcana" Width="270" Height="270" HorizontalAlignment="Center" VerticalAlignment="Top"
             Margin="0,58,0,0" IsHitTestVisible="False" Opacity="0.15"/>
     <Canvas x:Name="Embers" IsHitTestVisible="False"/>
-    <StackPanel Margin="18,14,18,12">
+    <!-- Body: blocks are re-placed in this grid by Set-Layout (vertical stack or wide strip) -->
+    <Grid x:Name="Body" Margin="18,14,18,12">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <StackPanel x:Name="HeadBlock">
       <Grid Margin="0,0,0,6">
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <Grid x:Name="Sigil" Width="38" Height="38" Margin="0,0,11,0" VerticalAlignment="Center"/>
@@ -448,9 +454,16 @@ if (-not ('ArcaneAspect' -as [type])) {
                  TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,4" Height="28" TextTrimming="WordEllipsis">
         <TextBlock.Effect><DropShadowEffect Color="#B48CFF" BlurRadius="10" ShadowDepth="0" Opacity="0.9"/></TextBlock.Effect>
       </TextBlock>
-      <UniformGrid x:Name="CoreRow" Columns="2"/>
-      <TextBlock x:Name="GpuHeader" Style="{StaticResource Section}"/>
-      <UniformGrid x:Name="GpuRow" Columns="2"/>
+      </StackPanel>
+      <StackPanel x:Name="CoreBlock" Width="256">
+        <TextBlock x:Name="CoreHeader" Style="{StaticResource Section}" Visibility="Collapsed"/>
+        <UniformGrid x:Name="CoreRow" Columns="2"/>
+      </StackPanel>
+      <StackPanel x:Name="GpuBlock" Width="256">
+        <TextBlock x:Name="GpuHeader" Style="{StaticResource Section}"/>
+        <UniformGrid x:Name="GpuRow" Columns="2"/>
+      </StackPanel>
+      <StackPanel x:Name="InfoBlock" Width="256">
       <TextBlock x:Name="SecTemp" Style="{StaticResource Section}"/>
       <WrapPanel x:Name="TempPanel"/>
       <TextBlock x:Name="SecDisk" Style="{StaticResource Section}"/>
@@ -465,9 +478,10 @@ if (-not ('ArcaneAspect' -as [type])) {
         <TextBlock x:Name="NetA" FontFamily="$Mono" FontSize="11" Foreground="#5FF2E0" HorizontalAlignment="Left"/>
         <TextBlock x:Name="NetB" FontFamily="$Mono" FontSize="11" Foreground="#B79BFF" HorizontalAlignment="Right"/>
       </Grid>
+      </StackPanel>
       <TextBlock x:Name="Status" FontFamily="$Serif" FontSize="9" Foreground="#625886" Margin="0,10,0,0"
                  HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" Text="summoning the spirits&#x2026;"/>
-    </StackPanel>
+    </Grid>
     <Canvas x:Name="Chaos" IsHitTestVisible="False"/>
   </Grid>
   </Grid>
@@ -478,6 +492,7 @@ if (-not ('ArcaneAspect' -as [type])) {
 $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $ui = @{}
 foreach ($n in 'Scaler', 'Frame', 'Root', 'Shell', 'Stars', 'Arcana', 'Embers', 'Chaos', 'Sigil', 'Title', 'Subtitle', 'Omen', 'CoreRow', 'GpuHeader', 'GpuRow',
+               'Body', 'HeadBlock', 'CoreBlock', 'CoreHeader', 'GpuBlock', 'InfoBlock',
                'SecTemp', 'TempPanel', 'SecDisk', 'DiskSpark', 'DiskA', 'DiskB', 'SecNet', 'NetSpark', 'NetA', 'NetB', 'Status') { $ui[$n] = $win.FindName($n) }
 
 # borderless but resizable from every edge
@@ -595,32 +610,37 @@ function New-Gauge([string[]]$Labels, [double]$Size = 116, [int]$RuneOffset = 0)
     $grid.RenderTransformOrigin = New-Object Windows.Point 0.5, 0.5
     $grid.RenderTransform = $tg
 
+    # ---- form 0: the ring (everything that makes up the classic gauge)
+    $ring = New-Object Windows.Controls.Grid
+    $ring.Width = $Size; $ring.Height = $Size
+
     $outer = New-Object Windows.Shapes.Ellipse
     $outer.Width = $Size - 2; $outer.Height = $Size - 2
     $outer.Stroke = New-Brush '#70B48CFF'; $outer.StrokeThickness = 1
     $outer.StrokeDashArray = New-Object Windows.Media.DoubleCollection (,[double[]](1, 5))
     Register-Spin $outer 60 $false 2
-    [void]$grid.Children.Add($outer)
+    [void]$ring.Children.Add($outer)
 
     $track = New-Object Windows.Shapes.Ellipse
     $track.Width = 2 * $r; $track.Height = 2 * $r
     $track.Stroke = New-Brush '#1CFFFFFF'; $track.StrokeThickness = 6
-    [void]$grid.Children.Add($track)
+    [void]$ring.Children.Add($track)
 
     $runeCanvas = New-Object Windows.Controls.Canvas
     $runeCanvas.Width = $Size; $runeCanvas.Height = $Size
     Add-RuneRing $runeCanvas $c $rr 12 ([math]::Max(7, $Size / 14.5)) '#58B48CFF' $RuneOffset
     Register-Spin $runeCanvas 120 $true 2
-    [void]$grid.Children.Add($runeCanvas)
+    [void]$ring.Children.Add($runeCanvas)
 
     $brush = New-Object Windows.Media.SolidColorBrush (Get-LoadColor 0)
+    $dim = New-Brush '#24FFFFFF'
     $glow = New-Glow '#5FF2E0' 14 0.95
     $arc = New-Object Windows.Shapes.Path
     $arc.Width = $Size; $arc.Height = $Size
     $arc.Stroke = $brush; $arc.StrokeThickness = 6
     $arc.StrokeStartLineCap = 'Round'; $arc.StrokeEndLineCap = 'Round'
     $arc.Effect = $glow
-    [void]$grid.Children.Add($arc)
+    [void]$ring.Children.Add($arc)
 
     # Eldritch+: two motes circle the gauge, faster the harder the part works
     $motes = New-Object Windows.Controls.Canvas
@@ -630,7 +650,60 @@ function New-Gauge([string[]]$Labels, [double]$Size = 116, [int]$RuneOffset = 0)
     $m2 = New-Object Windows.Shapes.Ellipse; $m2.Width = 3; $m2.Height = 3; $m2.Fill = New-Brush '#FFD7B8FF'
     $m2.Effect = New-Glow '#B48CFF' 6 1
     [void]$motes.Children.Add($m1); [void]$motes.Children.Add($m2)
-    [void]$grid.Children.Add($motes)
+    [void]$ring.Children.Add($motes)
+
+    # ---- abstract forms: 1 bar chart of recent history, 2 pie, 3 liquid orb, 4 sunburst
+    $mkCanvas = { $cv = New-Object Windows.Controls.Canvas; $cv.Width = $Size; $cv.Height = $Size; $cv.Opacity = 0; $cv }
+    $bars = & $mkCanvas
+    $nb = 14; $bw = ($r * 1.6) / $nb; $bx0 = $c - $r * 0.8; $bBase = $c + $r * 0.66
+    $bl = New-Object Windows.Shapes.Line; $bl.X1 = $bx0 - 2; $bl.X2 = $bx0 + $r * 1.6 + 2; $bl.Y1 = $bBase + 1; $bl.Y2 = $bBase + 1
+    $bl.Stroke = $dim; $bl.StrokeThickness = 1; [void]$bars.Children.Add($bl)
+    $barRects = @(for ($k = 0; $k -lt $nb; $k++) {
+        $rc = New-Object Windows.Shapes.Rectangle
+        $rc.Width = [math]::Max(1, $bw - 1.4); $rc.Height = 1; $rc.Fill = $brush; $rc.RadiusX = 1; $rc.RadiusY = 1
+        $rc.Opacity = 0.3 + 0.7 * $k / ($nb - 1)
+        [Windows.Controls.Canvas]::SetLeft($rc, $bx0 + $k * $bw); [Windows.Controls.Canvas]::SetTop($rc, $bBase - 1)
+        [void]$bars.Children.Add($rc); $rc
+    })
+
+    $pieC = & $mkCanvas
+    $pieRim = New-Object Windows.Shapes.Ellipse; $pieRim.Width = 2 * $r; $pieRim.Height = 2 * $r; $pieRim.Stroke = $brush; $pieRim.StrokeThickness = 1.5; $pieRim.Opacity = 0.6
+    [Windows.Controls.Canvas]::SetLeft($pieRim, $c - $r); [Windows.Controls.Canvas]::SetTop($pieRim, $c - $r)
+    $pie = New-Object Windows.Shapes.Path; $pie.Fill = $brush; $pie.Opacity = 0.5
+    [void]$pieC.Children.Add($pieRim); [void]$pieC.Children.Add($pie)
+
+    $orbC = & $mkCanvas
+    $ro = $r - 2
+    $orbFill = New-Object Windows.Shapes.Path; $orbFill.Fill = $brush; $orbFill.Opacity = 0.5
+    $orbFill.Clip = New-Object Windows.Media.EllipseGeometry -ArgumentList (New-Object Windows.Point $c, $c), ([double]$ro), ([double]$ro)
+    $orbRim = New-Object Windows.Shapes.Ellipse; $orbRim.Width = 2 * $ro; $orbRim.Height = 2 * $ro; $orbRim.Stroke = $brush; $orbRim.StrokeThickness = 2
+    [Windows.Controls.Canvas]::SetLeft($orbRim, $c - $ro); [Windows.Controls.Canvas]::SetTop($orbRim, $c - $ro)
+    $shine = New-Object Windows.Shapes.Ellipse; $shine.Width = $ro * 0.5; $shine.Height = $ro * 0.3; $shine.Fill = New-Brush '#40FFFFFF'
+    [Windows.Controls.Canvas]::SetLeft($shine, $c - $ro * 0.6); [Windows.Controls.Canvas]::SetTop($shine, $c - $ro * 0.75)
+    foreach ($el in $orbFill, $orbRim, $shine) { [void]$orbC.Children.Add($el) }
+
+    $sunC = & $mkCanvas
+    $sunLines = @(for ($k = 0; $k -lt 24; $k++) {
+        $a = $k / 24 * 2 * [math]::PI
+        $ln = New-Object Windows.Shapes.Line
+        $ln.X1 = $c + $r * 0.66 * [math]::Sin($a); $ln.Y1 = $c - $r * 0.66 * [math]::Cos($a)
+        $ln.X2 = $c + $r * 1.0 * [math]::Sin($a);  $ln.Y2 = $c - $r * 1.0 * [math]::Cos($a)
+        $ln.Stroke = $dim; $ln.StrokeThickness = 3.2; $ln.StrokeStartLineCap = 'Round'; $ln.StrokeEndLineCap = 'Round'
+        [void]$sunC.Children.Add($ln); $ln
+    })
+
+    # every form sits in the same box; morphing cross-fades, scales and spins between them
+    $layers = @($ring, $bars, $pieC, $orbC, $sunC)
+    $altGlows = @()
+    $layerScale = @(); $layerRot = @()
+    foreach ($ly in $layers) {
+        $st = New-Object Windows.Media.ScaleTransform; $rtf = New-Object Windows.Media.RotateTransform
+        $grp = New-Object Windows.Media.TransformGroup; $grp.Children.Add($st); $grp.Children.Add($rtf)
+        $ly.RenderTransformOrigin = New-Object Windows.Point 0.5, 0.5; $ly.RenderTransform = $grp
+        $layerScale += $st; $layerRot += $rtf
+        if ($ly -ne $ring) { $ag = New-Glow '#5FF2E0' 10 0.9; $ly.Effect = $ag; $altGlows += $ag }
+        [void]$grid.Children.Add($ly)
+    }
 
     $center = New-Object Windows.Controls.StackPanel
     $center.VerticalAlignment = 'Center'; $center.HorizontalAlignment = 'Center'
@@ -653,6 +726,9 @@ function New-Gauge([string[]]$Labels, [double]$Size = 116, [int]$RuneOffset = 0)
     $obj = [pscustomobject]@{ Root = $root; Grid = $grid; Arc = $arc; Brush = $brush; Glow = $glow; Value = $value; ValueGlow = $valueGlow; Sub = $sub
                               Label = $lbl; Outer = $outer; Runes = $runeCanvas; Motes = $motes; Mote1 = $m1; Mote2 = $m2; MoteGlow = $moteGlow
                               ScaleT = $scaleT; RotT = $rotT; TransT = $transT; Phase = [double]($script:Gauges.Count * 1.7)
+                              Layers = $layers; LayerScale = $layerScale; LayerRot = $layerRot; AltGlows = $altGlows; Form = 0; NextMorph = 0.0
+                              BarRects = $barRects; BarBase = $bBase; BarMax = $r * 1.3; Pie = $pie; OrbFill = $orbFill; RO = $ro
+                              SunLines = $sunLines; Lit = -1; Dim = $dim; Hist = (New-Object System.Collections.Generic.List[double])
                               C = $c; R = $r; RR = $rr; A1 = [double](Get-Random -Maximum 360); A2 = [double](Get-Random -Maximum 360)
                               Disp = 0.0; Target = 0.0; HasValue = $false }
     [void]$script:Gauges.Add($obj)
@@ -663,6 +739,74 @@ function Update-GaugeVisual($gauge) {
     $col = Get-LoadColor $gauge.Disp
     $gauge.Brush.Color = $col; $gauge.Glow.Color = $col
     $gauge.Value.Text = if ($gauge.HasValue) { '{0:0}%' -f $gauge.Disp } else { '—' }
+}
+
+# ---- abstract mode: morphing between forms
+$FormNames = @('ring', 'bars', 'pie', 'orb', 'sunburst')
+function Get-PieGeometry([double]$c, [double]$r, [double]$pct) {
+    $pct = [math]::Max(0, [math]::Min(99.95, $pct))
+    if ($pct -lt 0.3) { return [Windows.Media.Geometry]::Empty }
+    $ang = $pct / 100 * 2 * [math]::PI
+    $x = $c + $r * [math]::Sin($ang); $y = $c - $r * [math]::Cos($ang)
+    $large = if ($pct -gt 50) { 1 } else { 0 }
+    [Windows.Media.Geometry]::Parse([string]::Format($Inv, 'M {0},{0} L {0},{1} A {2},{2} 0 {3} 1 {4},{5} Z', $c, ($c - $r), $r, $large, $x, $y))
+}
+function Set-Form($gauge, [int]$form, [bool]$instant = $false) {
+    if ($gauge.Form -eq $form) { return }
+    $old = $gauge.Form; $gauge.Form = $form
+    $dur = if ($instant) { 0.01 } else { 1.1 }
+    $ease = New-Object Windows.Media.Animation.CubicEase; $ease.EasingMode = 'EaseOut'
+    $op = [Windows.UIElement]::OpacityProperty
+    $sx = [Windows.Media.ScaleTransform]::ScaleXProperty; $sy = [Windows.Media.ScaleTransform]::ScaleYProperty
+    $ang = [Windows.Media.RotateTransform]::AngleProperty
+    for ($k = 0; $k -lt $gauge.Layers.Count; $k++) {
+        $ly = $gauge.Layers[$k]; $st = $gauge.LayerScale[$k]; $rt = $gauge.LayerRot[$k]
+        if ($k -eq $form) {          # incoming: grows out of a spin
+            $a = New-Anim $ly.Opacity 1 $dur; $ly.BeginAnimation($op, $a)
+            $s = New-Anim 0.35 1 $dur; $s.EasingFunction = $ease; $st.BeginAnimation($sx, $s); $st.BeginAnimation($sy, $s)
+            $r = New-Anim -120 0 $dur; $r.EasingFunction = $ease; $rt.BeginAnimation($ang, $r)
+        } elseif ($k -eq $old -or $ly.Opacity -gt 0) {   # outgoing: swells and spins away
+            $a = New-Anim $ly.Opacity 0 ($dur * 0.8); $ly.BeginAnimation($op, $a)
+            $s = New-Anim 1 1.4 $dur; $st.BeginAnimation($sx, $s); $st.BeginAnimation($sy, $s)
+            $r = New-Anim 0 90 $dur; $rt.BeginAnimation($ang, $r)
+        }
+    }
+}
+function Update-Bars($gauge) {
+    $n = $gauge.BarRects.Count; $h = $gauge.Hist; $cnt = $h.Count
+    for ($k = 0; $k -lt $n; $k++) {
+        $idx = $cnt - $n + $k
+        $v = if ($idx -ge 0) { [math]::Max(0, [math]::Min(100, $h[$idx])) } else { 0 }
+        $bh = [math]::Max(1.5, $v / 100 * $gauge.BarMax)
+        $gauge.BarRects[$k].Height = $bh
+        [Windows.Controls.Canvas]::SetTop($gauge.BarRects[$k], $gauge.BarBase - $bh)
+    }
+}
+function Push-History($gauge, [double]$v) {
+    $gauge.Hist.Add($v)
+    while ($gauge.Hist.Count -gt $gauge.BarRects.Count) { $gauge.Hist.RemoveAt(0) }
+    Update-Bars $gauge
+}
+function Update-AltForms($gauge, [double]$t) {
+    $p = [math]::Max(0, [math]::Min(100, $gauge.Disp)); $c = $gauge.C
+    if ($gauge.Form -eq 2 -or $gauge.Layers[2].Opacity -gt 0) { $gauge.Pie.Data = Get-PieGeometry $c $gauge.R $p }
+    if ($gauge.Form -eq 3 -or $gauge.Layers[3].Opacity -gt 0) {
+        $ro = $gauge.RO; $y0 = $c + $ro - 2 * $ro * $p / 100
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append([string]::Format($Inv, 'M {0:0.0},{1:0.0}', ($c - $ro), ($c + $ro)))
+        for ($k = 0; $k -le 12; $k++) {
+            $x = $c - $ro + $k * $ro / 6
+            [void]$sb.Append([string]::Format($Inv, ' L {0:0.0},{1:0.0}', $x, ($y0 + 2.6 * [math]::Sin($x * 0.11 + $t * 3.2))))
+        }
+        [void]$sb.Append([string]::Format($Inv, ' L {0:0.0},{1:0.0} Z', ($c + $ro), ($c + $ro)))
+        $gauge.OrbFill.Data = [Windows.Media.Geometry]::Parse($sb.ToString())
+    }
+    $lit = [int][math]::Round($p / 100 * $gauge.SunLines.Count)
+    if ($lit -ne $gauge.Lit) {
+        for ($k = 0; $k -lt $gauge.SunLines.Count; $k++) { $gauge.SunLines[$k].Stroke = if ($k -lt $lit) { $gauge.Brush } else { $gauge.Dim } }
+        $gauge.Lit = $lit
+    }
+    foreach ($ag in $gauge.AltGlows) { $ag.Color = $gauge.Brush.Color }
 }
 
 # Sparkline: two glowing traces with a soft fill (sqrt scale so small flows still show)
@@ -725,6 +869,8 @@ $cn = $env:COMPUTERNAME
 Register-Label $ui.Title @('S Y S T E M   M O N I T O R', 'A R C A N E   M O N I T O R', 'A R C A N E   M O N I T O R', 'A R C A N E   O R A C L E',
                            'W H I M S Y   O R A C L E', '~ W I L D   M A G I C ~')
 Register-Label $ui.Subtitle @($cn, "ᛟ  $cn  ᛟ", "ᛟ  $cn  ᛟ", "ᛟ ᚨ  $cn  ᚨ ᛟ", "✿  $cn  ✿", "✺ ✹ ★  $cn  ★ ✹ ✺")
+Register-Label $ui.CoreHeader @('CPU & Memory', '✧  MIND & WELL  ·  cpu, memory', '✧  MIND & WELL  ·  cpu, memory', '✧  THE MIND AND THE WELL',
+                                '☾  DREAMS AND WISHES', '★  BRAIN JUICE  ★')
 Register-Label $ui.SecTemp @('Temperature', '✧  EMBERS  ·  temperature', '✧  EMBERS  ·  temperature', '✧  EMBERS OF THE FORGE',
                              '☾  FAERIE EMBERS  ·  temperature', '★  HOT HOT HOT  ★  temperature')
 Register-Label $ui.SecDisk @('Disk', '✧  FLUX  ·  disk', '✧  FLUX  ·  disk', '✧  FLUX OF THE STONES',
@@ -828,21 +974,22 @@ $Spark = @{ Disk = (New-Spark $ui.DiskSpark); Net = (New-Spark $ui.NetSpark) }
 
 # Wild Magic: these text elements cycle through the rainbow
 $script:Rainbow = New-Object Windows.Media.SolidColorBrush (New-Color '#FFFFFF')
-$script:RainbowTargets = @(foreach ($el in @($ui.Title, $ui.Omen, $ui.GpuHeader, $ui.SecTemp, $ui.SecDisk, $ui.SecNet) + @($script:Gauges | ForEach-Object { $_.Label })) {
+$script:RainbowTargets = @(foreach ($el in @($ui.Title, $ui.Omen, $ui.CoreHeader, $ui.GpuHeader, $ui.SecTemp, $ui.SecDisk, $ui.SecNet) + @($script:Gauges | ForEach-Object { $_.Label })) {
     @{ El = $el; Orig = $el.Foreground }
 })
 
 # star field behind everything (and clipping for the particle layers)
-$script:StarsMade = $false
+$script:StarsW = 0.0
 $ui.Stars.Add_SizeChanged({
     $w = $ui.Stars.ActualWidth; $h = $ui.Stars.ActualHeight
     foreach ($cv in $ui.Stars, $ui.Embers, $ui.Chaos) {
         $cv.Clip = New-Object Windows.Media.RectangleGeometry -ArgumentList (New-Object Windows.Rect 0, 0, $w, $h), ([double]20), ([double]20)
     }
-    if ($script:StarsMade -or $w -lt 50) { return }
-    $script:StarsMade = $true
+    if ($w -lt 50 -or [math]::Abs($w - $script:StarsW) -lt 40) { return }   # (re)scatter when the layout changes shape
+    $script:StarsW = $w
+    $ui.Stars.Children.Clear()
     $rnd = New-Object Random
-    for ($i = 0; $i -lt 30; $i++) {
+    for ($i = 0; $i -lt [int](30 * $w / 290); $i++) {
         $s = New-Object Windows.Shapes.Ellipse
         $d = 0.8 + $rnd.NextDouble() * 1.8
         $s.Width = $d; $s.Height = $d
@@ -1078,6 +1225,7 @@ function Set-Mysticism([int]$lvl) {
         $gauge.Arc.Effect = if ($lvl -ge 1) { $gauge.Glow } else { $null }
         $gauge.Glow.Opacity = @(0, 0.55, 0.95, 1, 1, 1)[$lvl]; $gauge.Glow.BlurRadius = 14
         $gauge.Value.Effect = if ($lvl -ge 1) { $gauge.ValueGlow } else { $null }
+        for ($k = 1; $k -lt $gauge.Layers.Count; $k++) { $gauge.Layers[$k].Effect = if ($lvl -ge 1) { $gauge.AltGlows[$k - 1] } else { $null } }
         $gauge.Motes.Visibility = & $vis ($lvl -ge 3)
         $gauge.ScaleT.ScaleX = 1; $gauge.ScaleT.ScaleY = 1; $gauge.RotT.Angle = 0; $gauge.TransT.X = 0; $gauge.TransT.Y = 0
         Update-GaugeVisual $gauge
@@ -1094,12 +1242,58 @@ function Set-Mysticism([int]$lvl) {
     foreach ($mi in $script:LevelItems) { $mi.IsChecked = ([int]$mi.Tag -eq $lvl) }
 }
 
+# ---------------------------------------------------------------- layout + abstract toggles
+$VerticalWidth = 320; $HorizontalWidth = 876
+$script:IsHorizontal = $false; $script:IsAbstract = $false
+function Set-Layout([bool]$h) {
+    $script:IsHorizontal = $h
+    $script:ClampNext = $true
+    $place = {
+        param($el, [int]$row, [int]$col, [int]$span, [double]$left, [double]$top)
+        [Windows.Controls.Grid]::SetRow($el, $row); [Windows.Controls.Grid]::SetColumn($el, $col); [Windows.Controls.Grid]::SetColumnSpan($el, $span)
+        $el.Margin = New-Object Windows.Thickness $left, $top, 0, 0
+    }
+    if ($h) {   # header across the top; core | gpus | temps+disk+net side by side
+        & $place $ui.HeadBlock 0 0 3 0 0
+        & $place $ui.CoreBlock 1 0 1 0 0
+        & $place $ui.GpuBlock  1 1 1 22 0
+        & $place $ui.InfoBlock 1 2 1 22 0
+        & $place $ui.Status    2 0 3 0 10
+        $ui.CoreHeader.Visibility = 'Visible'
+        $ui.Frame.Width = $HorizontalWidth
+    } else {
+        & $place $ui.HeadBlock 0 0 3 0 0
+        & $place $ui.CoreBlock 1 0 3 0 0
+        & $place $ui.GpuBlock  2 0 3 0 0
+        & $place $ui.InfoBlock 3 0 3 0 0
+        & $place $ui.Status    4 0 3 0 10
+        $ui.CoreHeader.Visibility = 'Collapsed'
+        $ui.Frame.Width = $VerticalWidth
+    }
+    if ($miHoriz) { $miHoriz.IsChecked = $h }
+}
+function Set-Abstract([bool]$on) {
+    $script:IsAbstract = $on
+    $t = $script:Clock.Elapsed.TotalSeconds; $i = 0
+    foreach ($gauge in $script:Gauges) {
+        if ($on) { $gauge.NextMorph = $t + 2.5 + $i * 2.2 } else { Set-Form $gauge 0 }
+        $i++
+    }
+    if ($miAbs) { $miAbs.IsChecked = $on }
+}
+
 # ---------------------------------------------------------------- settings / window behaviour
 $settings = $null
 try { if (Test-Path $SettingsPath) { $settings = Get-Content $SettingsPath -Raw | ConvertFrom-Json } } catch {}
-$width = 320
-if ($settings -and $settings.Width -ge 180 -and $settings.Width -le 2400) { $width = [double]$settings.Width }
-$win.Width = $width
+$script:Scale = 1.0
+if ($settings -and $settings.Scale -ge 0.3 -and $settings.Scale -le 6) { $script:Scale = [double]$settings.Scale }
+elseif ($settings -and $settings.Width -ge 180 -and $settings.Width -le 2400) { $script:Scale = [double]$settings.Width / $VerticalWidth }
+$startH = $settings -and [bool]$settings.Horizontal
+if ($PSBoundParameters.ContainsKey('Horizontal')) { $startH = [bool]$Horizontal }
+$startAbs = $settings -and [bool]$settings.Abstract
+if ($PSBoundParameters.ContainsKey('Abstract')) { $startAbs = [bool]$Abstract }
+$natW = if ($startH) { $HorizontalWidth } else { $VerticalWidth }
+$win.Width = $natW * $script:Scale
 $vs = @{ L = [Windows.SystemParameters]::VirtualScreenLeft; T = [Windows.SystemParameters]::VirtualScreenTop
          W = [Windows.SystemParameters]::VirtualScreenWidth; H = [Windows.SystemParameters]::VirtualScreenHeight }
 if ($settings -and $settings.Left -ge $vs.L -and $settings.Left -lt ($vs.L + $vs.W - 60) -and $settings.Top -ge $vs.T -and $settings.Top -lt ($vs.T + $vs.H - 60)) {
@@ -1107,19 +1301,34 @@ if ($settings -and $settings.Left -ge $vs.L -and $settings.Left -lt ($vs.L + $vs
     if ($null -ne $settings.Topmost) { $win.Topmost = [bool]$settings.Topmost }
 } else {
     $wa = [Windows.SystemParameters]::WorkArea
-    $win.WindowStartupLocation = 'Manual'; $win.Left = $wa.Right - $width - 20; $win.Top = $wa.Top + 10
+    $win.WindowStartupLocation = 'Manual'; $win.Left = $wa.Right - $win.Width - 20; $win.Top = $wa.Top + 10
 }
 $startLevel = 2
 if ($settings -and $null -ne $settings.Mysticism) { $startLevel = [int]$settings.Mysticism }
 if ($Mysticism -ge 0) { $startLevel = $Mysticism }
 
-# the window keeps the content's proportions: height follows width
+# The content is drawn at its natural size and scaled by the Viewbox; the window is
+# natural size x Scale, so its proportions always match (WM_SIZING keeps them while dragging).
 function Update-Aspect {
     $fw = $ui.Frame.ActualWidth; $fh = $ui.Frame.ActualHeight
-    if ($fw -le 0) { $ui.Frame.Measure((New-Object Windows.Size 320, ([double]::PositiveInfinity))); $fw = 320; $fh = $ui.Frame.DesiredSize.Height }
-    if ($fh -gt 0) { [ArcaneAspect]::Ratio = $fh / $fw; $win.Height = $win.Width * $fh / $fw }
+    if ($fw -le 0 -or $fh -le 0) {
+        $inf = [double]::PositiveInfinity
+        $ui.Frame.Measure((New-Object Windows.Size $inf, $inf)); $fw = $ui.Frame.DesiredSize.Width; $fh = $ui.Frame.DesiredSize.Height
+    }
+    if ($fw -gt 0 -and $fh -gt 0) { [ArcaneAspect]::Ratio = $fh / $fw; $win.Width = $script:Scale * $fw; $win.Height = $script:Scale * $fh }
 }
 $ui.Frame.Add_SizeChanged({ Update-Aspect })
+# the user dragged an edge: remember the new scale
+$win.Add_SizeChanged({
+    if ($ui.Frame.ActualWidth -gt 0) { $script:Scale = $win.ActualWidth / $ui.Frame.ActualWidth }
+    # after a layout switch, slide back on-screen if the wider/taller window now overhangs an edge
+    if ($script:ClampNext) {
+        $script:ClampNext = $false
+        $right = $vs.L + $vs.W; $bottom = $vs.T + $vs.H
+        if ($win.Left + $win.ActualWidth -gt $right) { $win.Left = [math]::Max($vs.L, $right - $win.ActualWidth) }
+        if ($win.Top + $win.ActualHeight -gt $bottom) { $win.Top = [math]::Max($vs.T, $bottom - $win.ActualHeight) }
+    }
+})
 $win.Add_SourceInitialized({ try { [ArcaneAspect]::Attach($win) } catch { Write-UiError $_ } })
 
 # drag to move; double-click to cycle the mysticism level
@@ -1141,8 +1350,12 @@ for ($i = 0; $i -le $MaxLevel; $i++) {
 [void]$miMyst.Items.Add((New-Object Windows.Controls.Separator))
 $miHint = New-Object Windows.Controls.MenuItem; $miHint.Header = '(double-click the widget to cycle)'; $miHint.IsEnabled = $false
 [void]$miMyst.Items.Add($miHint)
+$miHoriz = New-Object Windows.Controls.MenuItem; $miHoriz.Header = 'Horizontal layout'; $miHoriz.IsCheckable = $true
+$miHoriz.Add_Click({ Set-Layout $miHoriz.IsChecked })
+$miAbs = New-Object Windows.Controls.MenuItem; $miAbs.Header = 'Abstract (gauges shape-shift)'; $miAbs.IsCheckable = $true
+$miAbs.Add_Click({ Set-Abstract $miAbs.IsChecked })
 $miSize = New-Object Windows.Controls.MenuItem; $miSize.Header = 'Reset size'
-$miSize.Add_Click({ $win.Width = 320; Update-Aspect })
+$miSize.Add_Click({ $script:Scale = 1.0; Update-Aspect })
 $miTop = New-Object Windows.Controls.MenuItem; $miTop.Header = 'Always on top'; $miTop.IsCheckable = $true; $miTop.IsChecked = $win.Topmost
 $miTop.Add_Click({ $win.Topmost = $miTop.IsChecked })
 $miStart = New-Object Windows.Controls.MenuItem; $miStart.Header = 'Start with Windows'; $miStart.IsCheckable = $true; $miStart.IsChecked = (Test-Path $StartupLink)
@@ -1151,7 +1364,7 @@ $miData = New-Object Windows.Controls.MenuItem; $miData.Header = 'Open stats fol
 $miData.Add_Click({ Start-Process explorer.exe $AppDir })
 $miClose = New-Object Windows.Controls.MenuItem; $miClose.Header = 'Dismiss the spirits (close)'
 $miClose.Add_Click({ $win.Close() })
-foreach ($m in $miMyst, $miSize, $miTop, $miStart, $miData) { [void]$menu.Items.Add($m) }
+foreach ($m in $miMyst, $miHoriz, $miAbs, $miSize, $miTop, $miStart, $miData) { [void]$menu.Items.Add($m) }
 [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
 [void]$menu.Items.Add($miClose)
 $win.ContextMenu = $menu
@@ -1203,6 +1416,8 @@ function Update-FromStats($s) {
     Update-Spark $Spark.Net $s.network.recvBytesPerSec $s.network.sentBytesPerSec
     $ui.NetA.Text = [char]0x2193 + ' ' + (Format-Rate $s.network.recvBytesPerSec)
     $ui.NetB.Text = [char]0x2191 + ' ' + (Format-Rate $s.network.sentBytesPerSec)
+
+    foreach ($gauge in $script:Gauges) { Push-History $gauge $gauge.Target }
 
     $lvl = $script:Level
     if ($lvl -ge 3 -and [DateTime]::Now -ge $script:NextOmen) {
@@ -1263,6 +1478,14 @@ $animTimer.Add_Tick({
                 $gauge.ScaleT.ScaleX = $sc; $gauge.ScaleT.ScaleY = $sc
                 $gauge.MoteGlow.Color = $gauge.Brush.Color
             } elseif ($lvl -eq 3) { $gauge.MoteGlow.Color = $gauge.Brush.Color }
+            if ($script:IsAbstract) {
+                if ($t -ge $gauge.NextMorph) {     # shape-shift to a different random form
+                    $next = $rndE.Next($gauge.Layers.Count - 1); if ($next -ge $gauge.Form) { $next++ }
+                    Set-Form $gauge $next
+                    $gauge.NextMorph = $t + 6 + $rndE.NextDouble() * 6
+                }
+                Update-AltForms $gauge $t
+            }
         }
         if ($lvl -eq 5) {
             $script:Rainbow.Color = Get-HueColor ($t * 90) 0.45 1
@@ -1276,13 +1499,16 @@ $animTimer.Add_Tick({
 })
 
 Set-Mysticism $startLevel
+Set-Layout $startH
+Set-Abstract $startAbs
 Update-Aspect
 $dataTimer.Start(); $animTimer.Start()
 
 $win.Add_Closing({
     $sync.Stop = $true
     $dataTimer.Stop(); $animTimer.Stop()
-    try { @{ Left = $win.Left; Top = $win.Top; Width = $win.Width; Topmost = $win.Topmost; Mysticism = $script:Level } | ConvertTo-Json | Set-Content -Path $SettingsPath -Encoding UTF8 } catch {}
+    try { @{ Left = $win.Left; Top = $win.Top; Scale = $script:Scale; Topmost = $win.Topmost; Mysticism = $script:Level
+                Horizontal = $script:IsHorizontal; Abstract = $script:IsAbstract } | ConvertTo-Json | Set-Content -Path $SettingsPath -Encoding UTF8 } catch {}
 })
 
 [void]$win.ShowDialog()

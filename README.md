@@ -31,6 +31,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\ArcaneMonitor.ps1
     meteors and ripples are everywhere, gauges wobble and cycle through the rainbow, the frame and text colour-cycle, and the
     oracle babbles nonsense every few seconds. Uses about one CPU core, so pick a lower level while gaming.
   - Set it from the command line with `-Mysticism 0..5`.
+- **Horizontal layout** (right-click toggle, or `-Horizontal`): the same information as a wide strip, with the header across the top
+  and three columns underneath: CPU and memory, GPUs, then temperatures, disk and network.
+- **Abstract** (right-click toggle, or `-Abstract`): every gauge shape-shifts every 6–12 s, spinning and swelling into a different
+  chart: **ring**, **bar chart** of the last 14 readings, **pie**, **liquid orb** that fills up and sloshes, or **sunburst** of
+  24 rays that light up. The number always stays in the centre. Works with every mysticism level.
 - **Resize** by dragging any edge or corner. Everything scales together and keeps its proportions.
   Right-click → *Reset size* restores the default. The size is remembered.
 - **Drag** anywhere to move it. The position is remembered.
