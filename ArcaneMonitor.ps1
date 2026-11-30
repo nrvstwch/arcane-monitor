@@ -27,8 +27,7 @@ param(
     [switch]$UninstallStartup,
     [ValidateRange(-1, 5)][int]$Mysticism = -1,  # 0 Mundane, 1 Veiled, 2 Arcane, 3 Eldritch, 4 Fey, 5 Wild Magic (-1 = last used)
     [switch]$Horizontal,                         # start in the wide layout (omit = last used; the menu toggles it)
-    [switch]$Abstract,                           # start with gauges morphing between chart types (omit = last used)
-    [switch]$Solid                               # opaque window: much faster to draw (esp. dual-GPU laptops), no outer glow
+    [switch]$Abstract                            # start with gauges morphing between chart types (omit = last used)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -345,9 +344,10 @@ if (-not $createdNew) { return }   # already running
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
-# Animation frame rate per level: a transparent window is redrawn whole on every frame, so the calm
-# levels run at 30 fps to save CPU; Eldritch and up run at 60 for smooth motion.
-$script:Fps = 30
+# Cap WPF animations at 24 fps. A transparent window is redrawn whole on every frame,
+# so the default 60 fps costs a lot of CPU for no visible gain on slow-moving runes.
+[Windows.Media.Animation.Timeline]::DesiredFrameRateProperty.OverrideMetadata([Windows.Media.Animation.Timeline],
+    (New-Object Windows.FrameworkPropertyMetadata -ArgumentList ([object]24)))
 
 $Runes = 'ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃᛇᛈᛉᛊᛏᛒᛖᛗᛚᛜᛞᛟ'
 $FeySet  = '✦✧★☆✶✷✸✹❋❀✿❁☾☽✺❂⋆'
@@ -376,12 +376,6 @@ public static class ArcaneAspect {
     public static int MaxWidth = 2400;
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
     static HwndSourceHook _hook = Hook;
-    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
-    // Windows 11: ask DWM for rounded corners (attribute 33 = DWMWA_WINDOW_CORNER_PREFERENCE, 2 = round). No-op on Windows 10.
-    public static void RoundCorners(Window w) {
-        int pref = 2;
-        try { DwmSetWindowAttribute(new WindowInteropHelper(w).Handle, 33, ref pref, 4); } catch { }
-    }
     public static void Attach(Window w) {
         var src = HwndSource.FromHwnd(new WindowInteropHelper(w).Handle);
         if (src != null) src.AddHook(_hook);
@@ -407,23 +401,11 @@ if (-not ('ArcaneAspect' -as [type])) {
                                                               ([Windows.DependencyObject].Assembly.Location), ([System.Xaml.XamlReader].Assembly.Location)
 }
 
-# Solid window: a transparent (layered) window is copied back from the GPU on every frame, which is
-# very slow on some machines (notably dual-GPU laptops). Solid mode draws a normal opaque window instead.
-# It can't change while the window is open, so toggling it restarts the widget.
-$preSettings = $null
-try { if (Test-Path $SettingsPath) { $preSettings = Get-Content $SettingsPath -Raw | ConvertFrom-Json } } catch {}
-$SolidMode = $preSettings -and [bool]$preSettings.Solid
-if ($PSBoundParameters.ContainsKey('Solid')) { $SolidMode = [bool]$Solid }
-$Pad      = if ($SolidMode) { 0 } else { 14 }          # transparent margin that holds the outer glow
-$AllowT   = if ($SolidMode) { 'False' } else { 'True' }
-$WinBg    = if ($SolidMode) { '#FF0B0816' } else { 'Transparent' }
-$Corner   = if ($SolidMode) { 0 } else { 20 }
-
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Arcane Monitor" Width="320" Height="700" SizeToContent="Manual"
-        WindowStyle="None" AllowsTransparency="$AllowT" Background="$WinBg"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ResizeMode="CanResize">
   <Window.Resources>
     <Style x:Key="Section" TargetType="TextBlock">
@@ -435,8 +417,8 @@ $Corner   = if ($SolidMode) { 0 } else { 20 }
   </Window.Resources>
   <Viewbox x:Name="Scaler" Stretch="Uniform">
   <Grid x:Name="Frame" Width="320" Background="#01000000">
-  <Grid x:Name="Root" Margin="$Pad">
-    <Border x:Name="Shell" CornerRadius="$Corner" BorderThickness="1.5">
+  <Grid x:Name="Root" Margin="14">
+    <Border x:Name="Shell" CornerRadius="20" BorderThickness="1.5">
       <Border.Effect><DropShadowEffect Color="#8A5CFF" BlurRadius="26" ShadowDepth="0" Opacity="0.6"/></Border.Effect>
       <Border.BorderBrush>
         <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
@@ -540,9 +522,7 @@ function Get-HueColor([double]$h, [double]$s = 0.6, [double]$v = 1.0, [int]$a = 
     [Windows.Media.Color]::FromArgb([byte]$a, [byte](($rr + $m) * 255), [byte](($gg + $m) * 255), [byte](($bb + $m) * 255))
 }
 function New-Anim([double]$from, [double]$to, [double]$seconds) {
-    $a = New-Object Windows.Media.Animation.DoubleAnimation -ArgumentList $from, $to, (New-Object Windows.Duration ([TimeSpan]::FromSeconds($seconds)))
-    [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, [Nullable[int]]$script:Fps)
-    $a
+    New-Object Windows.Media.Animation.DoubleAnimation -ArgumentList $from, $to, (New-Object Windows.Duration ([TimeSpan]::FromSeconds($seconds)))
 }
 function Start-Spin($el, [double]$seconds, [bool]$reverse = $false) {
     $rt = New-Object Windows.Media.RotateTransform
@@ -1022,276 +1002,141 @@ $ui.Stars.Add_SizeChanged({
     }
 })
 
-# ---------------------------------------------------------------- per-frame effects engine (Eldritch and up)
-# Everything that moves every frame (motes, breathing glows, wobble, rainbow, particles) runs here
-# in compiled C#, driven by CompositionTarget.Rendering, so motion is synced to the screen's
-# redraws instead of a PowerShell timer. It's only hooked at Eldritch and above, so the lower
-# levels don't force continuous redraws.
-$FxSource = @'
-using System;
-using System.Collections.Generic;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
-using System.Windows.Media.Effects;
-using System.Windows.Shapes;
-
-public class FxGauge {
-    public FrameworkElement Grid; public ScaleTransform ScaleT; public RotateTransform RotT; public TranslateTransform TransT;
-    public UIElement Mote1, Mote2; public DropShadowEffect MoteGlow, Glow; public SolidColorBrush Brush;
-    public double C, R, RR, Phase, A1, A2, Disp;
-}
-
-public static class ArcaneFx {
-    class P {
-        public int Kind; public FrameworkElement El; public Canvas Cv; public RotateTransform RT;
-        public double X, Y, Vx, Vy, Life, Span, MaxOp, Vr, Rot, Sway, Ph, R0, R1;
-    }
-    public static List<FxGauge> Gauges = new List<FxGauge>();
-    public static Canvas Embers, Chaos;
-    public static SolidColorBrush Rainbow;
-    public static GradientStopCollection BorderStops; public static GradientStop BgStop; public static DropShadowEffect ShellGlow;
-    public static string Runes = "", FeySet = "", WildSet = "";
-    public static FontFamily GlyphFont;
-    public static int Level;
-    public static double Fps;                 // measured redraw rate (only while hooked, i.e. Eldritch and up)
-    public static bool ParticleGlow = false;  // per-particle blur is very expensive in a transparent window
-
-    static double fpsT = -1; static int frames;
-    static Color[] origBorder; static Color origBg, origShell;
-    static readonly List<P> ps = new List<P>();
-    static readonly Random rnd = new Random();
-    static double lastT = -1, nGlyph, nStreak, nRipple, nBurst, glyphAcc;
-    static bool inited, hooked;
-
-    static double Rd() { return rnd.NextDouble(); }
-
-    public static void Init() {
-        if (inited) return; inited = true;
-        origBorder = new Color[BorderStops.Count];
-        for (int i = 0; i < BorderStops.Count; i++) origBorder[i] = BorderStops[i].Color;
-        origBg = BgStop.Color; origShell = ShellGlow.Color;
-    }
-
-    public static void SetLevel(int lvl) {
-        Init();
-        Level = lvl; Clear();
-        nGlyph = nStreak = nRipple = nBurst = 0; glyphAcc = 0; lastT = -1;
-        for (int i = 0; i < BorderStops.Count; i++) BorderStops[i].Color = origBorder[i];
-        BgStop.Color = origBg; ShellGlow.Color = origShell;
-        foreach (var g in Gauges) {
-            g.ScaleT.ScaleX = 1; g.ScaleT.ScaleY = 1; g.RotT.Angle = 0; g.TransT.X = 0; g.TransT.Y = 0; g.Glow.BlurRadius = 14;
-        }
-        Fps = 0; fpsT = -1; frames = 0;
-        bool want = lvl >= 3;
-        if (want && !hooked) { CompositionTarget.Rendering += OnRendering; hooked = true; }
-        else if (!want && hooked) { CompositionTarget.Rendering -= OnRendering; hooked = false; }
-    }
-
-    public static void Clear() {
-        foreach (var p in ps) p.Cv.Children.Remove(p.El);
-        ps.Clear();
-    }
-
-    public static Color Hue(double h, double s, double v, byte a) {
-        h = ((h % 360) + 360) % 360;
-        double c = v * s, x = c * (1 - Math.Abs((h / 60) % 2 - 1)), m = v - c, r, g, b;
-        switch ((int)(h / 60)) {
-            case 0: r = c; g = x; b = 0; break;  case 1: r = x; g = c; b = 0; break;
-            case 2: r = 0; g = c; b = x; break;  case 3: r = 0; g = x; b = c; break;
-            case 4: r = x; g = 0; b = c; break;  default: r = c; g = 0; b = x; break;
-        }
-        return Color.FromArgb(a, (byte)((r + m) * 255), (byte)((g + m) * 255), (byte)((b + m) * 255));
-    }
-    static Color Hue(double h, double s, double v) { return Hue(h, s, v, 255); }
-
-    static void OnRendering(object sender, EventArgs e) {
-        var re = e as RenderingEventArgs;
-        double t = re != null ? re.RenderingTime.TotalSeconds : Environment.TickCount / 1000.0;
-        if (lastT < 0) { lastT = t; return; }
-        double dt = t - lastT;
-        if (dt <= 0) return;                 // Rendering can fire twice for the same frame
-        lastT = t; if (dt > 0.1) dt = 0.1;
-        frames++;
-        if (fpsT < 0) fpsT = t;
-        if (t - fpsT >= 1) { Fps = frames / (t - fpsT); frames = 0; fpsT = t; }
-        try { Step(t, dt, Level); } catch { }
-    }
-
-    static void Step(double t, double dt, int lvl) {
-        double mfac = lvl == 3 ? 1 : lvl == 4 ? 1.8 : 5;
-        foreach (var g in Gauges) {
-            g.A1 += dt * (25 + g.Disp * 3.2) * mfac;      // degrees/s, faster under load
-            g.A2 -= dt * (12 + g.Disp * 1.2) * mfac;
-            double r1 = g.A1 * Math.PI / 180, r2 = g.A2 * Math.PI / 180;
-            Canvas.SetLeft(g.Mote1, g.C + g.R * Math.Sin(r1) - 2.5); Canvas.SetTop(g.Mote1, g.C - g.R * Math.Cos(r1) - 2.5);
-            Canvas.SetLeft(g.Mote2, g.C + g.RR * Math.Sin(r2) - 1.5); Canvas.SetTop(g.Mote2, g.C - g.RR * Math.Cos(r2) - 1.5);
-            g.Glow.BlurRadius = 12 + 7 * (1 + Math.Sin(t * (1.2 + g.Disp / 18) * Math.Max(1, mfac / 2)));
-            if (lvl >= 4) {
-                double ph = g.Phase, sc;
-                if (lvl == 4) {
-                    g.TransT.X = 0; g.TransT.Y = 3 * Math.Sin(t * 1.6 + ph);
-                    g.RotT.Angle = 2 * Math.Sin(t * 1.1 + ph);
-                    sc = 1 + 0.02 * Math.Sin(t * 2 + ph);
-                } else {
-                    g.TransT.X = 5 * Math.Sin(t * 1.7 + ph); g.TransT.Y = 5 * Math.Cos(t * 2.2 + ph);
-                    g.RotT.Angle = 10 * Math.Sin(t * 2.3 + ph);
-                    sc = 1 + 0.08 * Math.Sin(t * 3.1 + ph);
-                    var col = Hue(t * 140 + ph * 57 + g.Disp * 2, 0.65, 1);
-                    g.Brush.Color = col; g.Glow.Color = col;
-                }
-                g.ScaleT.ScaleX = sc; g.ScaleT.ScaleY = sc;
-            }
-            g.MoteGlow.Color = g.Brush.Color;
-        }
-        if (lvl == 5) {
-            Rainbow.Color = Hue(t * 90, 0.45, 1);
-            if (BorderStops.Count >= 3) {
-                BorderStops[0].Color = Hue(t * 160, 0.7, 1); BorderStops[1].Color = Hue(t * 160 + 120, 0.7, 0.6); BorderStops[2].Color = Hue(t * 160 + 240, 0.7, 1);
-            }
-            BgStop.Color = Hue(t * 35, 0.75, 0.32, 242);
-            ShellGlow.Color = Hue(t * 160 + 60, 0.8, 1);
-        }
-        Particles(t, dt, lvl);
-    }
-
-    // ---- particles: 0 glyph, 1 streak (shooting star), 2 ripple
-    static void AddGlyph(Canvas cv, string set, double x, double y, double vx, double vy, double size, Color col,
-                         double span, double maxOp, double vr, bool glow, double sway) {
-        if (string.IsNullOrEmpty(set)) return;
-        var tb = new TextBlock();
-        tb.Text = set[rnd.Next(set.Length)].ToString();
-        tb.FontFamily = GlyphFont; tb.FontSize = size;
-        tb.Foreground = new SolidColorBrush(col);
-        if (glow && ParticleGlow) tb.Effect = new DropShadowEffect { Color = col, BlurRadius = 8, ShadowDepth = 0 };
-        tb.Opacity = 0; tb.IsHitTestVisible = false;
-        RotateTransform rt = null;
-        if (vr != 0) { rt = new RotateTransform(); tb.RenderTransformOrigin = new Point(0.5, 0.5); tb.RenderTransform = rt; }
-        Canvas.SetLeft(tb, x); Canvas.SetTop(tb, y);
-        cv.Children.Add(tb);
-        ps.Add(new P { Kind = 0, El = tb, Cv = cv, RT = rt, X = x, Y = y, Vx = vx, Vy = vy, Span = span, MaxOp = maxOp, Vr = vr, Sway = sway, Ph = Rd() * 6.28 });
-    }
-    static void AddStreak(Canvas cv) {
-        double w = cv.ActualWidth, h = cv.ActualHeight;
-        bool fromLeft = rnd.Next(2) == 0;
-        double x = fromLeft ? Rd() * w * 0.6 : w * 0.4 + Rd() * w * 0.6, y = Rd() * h * 0.5;
-        double speed = 220 + Rd() * 220, vx = fromLeft ? speed : -speed, vy = speed * (0.35 + Rd() * 0.35);
-        var lg = new LinearGradientBrush();
-        lg.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 0));
-        lg.GradientStops.Add(new GradientStop(Color.FromArgb(255, 255, 255, 255), 1));
-        lg.StartPoint = fromLeft ? new Point(0, 0) : new Point(1, 0);
-        lg.EndPoint = fromLeft ? new Point(1, 1) : new Point(0, 1);
-        var ln = new Line { Stroke = lg, StrokeThickness = 1.8, StrokeEndLineCap = PenLineCap.Round, IsHitTestVisible = false };
-        if (ParticleGlow) ln.Effect = new DropShadowEffect { Color = Colors.White, BlurRadius = 6, ShadowDepth = 0, Opacity = 0.9 };
-        cv.Children.Add(ln);
-        ps.Add(new P { Kind = 1, El = ln, Cv = cv, X = x, Y = y, Vx = vx, Vy = vy, Span = 0.7 + Rd() * 0.5, MaxOp = 1 });
-    }
-    static void AddRipple(Canvas cv, FxGauge g, double growth, Color col, double span, double maxOp) {
-        Point pt = g.Grid.TranslatePoint(new Point(g.C, g.C), cv);
-        var el = new Ellipse { Stroke = new SolidColorBrush(col), StrokeThickness = 1.5, Opacity = 0, IsHitTestVisible = false };
-        cv.Children.Add(el);
-        ps.Add(new P { Kind = 2, El = el, Cv = cv, X = pt.X, Y = pt.Y, Span = span, MaxOp = maxOp, R0 = g.R * 0.95, R1 = g.R * growth });
-    }
-
-    static void Particles(double t, double dt, int lvl) {
-        if (Embers == null) return;
-        double w = Embers.ActualWidth, h = Embers.ActualHeight;
-        if (w < 50) return;
-        int gc = Gauges.Count;
-
-        if (lvl == 3) {            // runes rise like embers
-            if (t >= nGlyph && ps.Count < 14) {
-                nGlyph = t + 0.35 + Rd() * 0.6;
-                var col = rnd.Next(3) == 0 ? Color.FromRgb(0x7F, 0xF5, 0xE8) : Color.FromRgb(0xD7, 0xB8, 0xFF);
-                AddGlyph(Embers, Runes, 12 + Rd() * (w - 24), h - 12, 0, -(14 + Rd() * 18), 9 + rnd.Next(6), col, 4 + Rd() * 3, 0.6, 0, true, 6);
-            }
-        } else if (lvl == 4) {     // pastel sparkles twirl upward; shooting stars; ripples from the gauges
-            if (t >= nGlyph && ps.Count < 45) {
-                nGlyph = t + 0.07 + Rd() * 0.12;
-                AddGlyph(Embers, FeySet + FeySet + Runes, 10 + Rd() * (w - 20), h - 10 - Rd() * h * 0.4,
-                         (Rd() - 0.5) * 16, -(12 + Rd() * 24), 8 + Rd() * 8, Hue(Rd() * 360, 0.35, 1),
-                         3 + Rd() * 3, 0.75, (Rd() - 0.5) * 80, rnd.Next(3) == 0, 8);
-            }
-            if (t >= nStreak) { nStreak = t + 2 + Rd() * 2.5; AddStreak(Embers); }
-            if (t >= nRipple && gc > 0) { nRipple = t + 1.2 + Rd() * 1.4; AddRipple(Embers, Gauges[rnd.Next(gc)], 1.9, Hue(Rd() * 360, 0.45, 1), 1.8, 0.6); }
-        } else if (lvl == 5) {     // everything, everywhere, all at once; a third of it on top of the numbers
-            glyphAcc += 80 * dt;
-            while (glyphAcc >= 1) {
-                glyphAcc -= 1;
-                if (ps.Count >= 130) { glyphAcc = 0; break; }
-                double ang = Rd() * 2 * Math.PI, spd = 20 + Rd() * 80;
-                bool onTop = Rd() < 0.33;
-                AddGlyph(onTop ? Chaos : Embers, WildSet, Rd() * w, Rd() * h, Math.Cos(ang) * spd, Math.Sin(ang) * spd,
-                         8 + Rd() * 16, Hue(Rd() * 360, 0.6, 1), 1.5 + Rd() * 2, onTop ? 0.5 : 0.9, (Rd() - 0.5) * 600, rnd.Next(5) == 0, 0);
-            }
-            if (t >= nStreak) { nStreak = t + 0.25 + Rd() * 0.45; AddStreak(rnd.Next(2) == 0 ? Chaos : Embers); }
-            if (t >= nRipple && gc > 0) { nRipple = t + 0.2 + Rd() * 0.25; AddRipple(Chaos, Gauges[rnd.Next(gc)], 2.6, Hue(Rd() * 360, 0.6, 1), 1.4, 0.45); }
-            if (t >= nBurst) {     // sparkle burst: a ring of glyphs explodes from a random point
-                nBurst = t + 1.2 + Rd() * 1.3;
-                double bx = 30 + Rd() * (w - 60), by = 30 + Rd() * (h - 60), hue = Rd() * 360;
-                var cv = rnd.Next(2) == 0 ? Chaos : Embers;
-                for (int k = 0; k < 14; k++) {
-                    double ang = k / 14.0 * 2 * Math.PI, spd = 90 + Rd() * 60;
-                    AddGlyph(cv, FeySet, bx, by, Math.Cos(ang) * spd, Math.Sin(ang) * spd, 10 + Rd() * 6, Hue(hue + k * 25, 0.6, 1), 1.2, 0.85, 360, false, 0);
-                }
-            }
-        }
-
-        for (int i = ps.Count - 1; i >= 0; i--) {
-            var p = ps[i];
-            p.Life += dt;
-            if (p.Life >= p.Span) { p.Cv.Children.Remove(p.El); ps.RemoveAt(i); continue; }
-            double f = p.Life / p.Span;
-            switch (p.Kind) {
-                case 0:
-                    p.X += p.Vx * dt; p.Y += p.Vy * dt;
-                    Canvas.SetLeft(p.El, p.X + p.Sway * Math.Sin(t * 1.3 + p.Ph)); Canvas.SetTop(p.El, p.Y);
-                    if (p.RT != null) { p.Rot += p.Vr * dt; p.RT.Angle = p.Rot; }
-                    p.El.Opacity = p.MaxOp * Math.Sin(Math.PI * f);
-                    break;
-                case 1:
-                    p.X += p.Vx * dt; p.Y += p.Vy * dt;
-                    var ln = (Line)p.El;
-                    ln.X1 = p.X - p.Vx * 0.13; ln.Y1 = p.Y - p.Vy * 0.13; ln.X2 = p.X; ln.Y2 = p.Y;
-                    ln.Opacity = p.MaxOp * (1 - f);
-                    break;
-                case 2:
-                    double r = p.R0 + (p.R1 - p.R0) * f;
-                    p.El.Width = 2 * r; p.El.Height = 2 * r;
-                    Canvas.SetLeft(p.El, p.X - r); Canvas.SetTop(p.El, p.Y - r);
-                    p.El.Opacity = p.MaxOp * (1 - f);
-                    break;
-            }
-        }
-    }
-}
-'@
-if (-not ('ArcaneFx' -as [type])) {
-    Add-Type -TypeDefinition $FxSource -ReferencedAssemblies ([Windows.Window].Assembly.Location), ([Windows.Media.Visual].Assembly.Location),
-                                                          ([Windows.DependencyObject].Assembly.Location), ([System.Xaml.XamlReader].Assembly.Location)
-}
+# ---------------------------------------------------------------- particles (Eldritch and up)
+# Embers = layer behind the stats; Chaos = layer ON TOP of the stats (Wild Magic only).
+$script:Particles = New-Object System.Collections.ArrayList
+$script:Next = @{ Glyph = 0.0; Streak = 0.0; Ripple = 0.0; Burst = 0.0 }
 $rndE = New-Object Random
-[ArcaneFx]::Embers = $ui.Embers; [ArcaneFx]::Chaos = $ui.Chaos; [ArcaneFx]::Rainbow = $script:Rainbow
-[ArcaneFx]::BorderStops = $ui.Shell.BorderBrush.GradientStops
-[ArcaneFx]::BgStop = $ui.Shell.Background.GradientStops[0]
-[ArcaneFx]::ShellGlow = $ui.Shell.Effect
-[ArcaneFx]::Runes = $Runes; [ArcaneFx]::FeySet = $FeySet; [ArcaneFx]::WildSet = $WildSet
-[ArcaneFx]::GlyphFont = New-Object Windows.Media.FontFamily $GlyphFont
-foreach ($gauge in $script:Gauges) {
-    $fg = New-Object FxGauge
-    $fg.Grid = $gauge.Grid; $fg.ScaleT = $gauge.ScaleT; $fg.RotT = $gauge.RotT; $fg.TransT = $gauge.TransT
-    $fg.Mote1 = $gauge.Mote1; $fg.Mote2 = $gauge.Mote2; $fg.MoteGlow = $gauge.MoteGlow; $fg.Glow = $gauge.Glow; $fg.Brush = $gauge.Brush
-    $fg.C = $gauge.C; $fg.R = $gauge.R; $fg.RR = $gauge.RR; $fg.Phase = $gauge.Phase; $fg.A1 = $gauge.A1; $fg.A2 = $gauge.A2
-    [ArcaneFx]::Gauges.Add($fg)
-    $gauge | Add-Member -NotePropertyName Fx -NotePropertyValue $fg
-    # rotating-but-unchanging layers are drawn once to a bitmap; turning a bitmap is cheap
-    foreach ($el in $gauge.Outer, $gauge.Runes) { $el.CacheMode = New-Object Windows.Media.BitmapCache -ArgumentList ([double]2) }
-}
-foreach ($el in $ui.Arcana, $sigilRing) { $el.CacheMode = New-Object Windows.Media.BitmapCache -ArgumentList ([double]2) }
 
-# 0 = software rendering (no GPU help), 2 = full hardware acceleration
-$RenderTier = [Windows.Media.RenderCapability]::Tier -shr 16
-$WidgetInfoPath = Join-Path $AppDir 'widget.json'
+function Add-Glyph($canvas, [string]$set, [double]$x, [double]$y, [double]$vx, [double]$vy, [double]$size, $color,
+                   [double]$span, [double]$maxOp, [double]$vr, [bool]$glow, [double]$sway = 0) {
+    $tb = New-Object Windows.Controls.TextBlock
+    $tb.Text = [string]$set[$rndE.Next($set.Length)]
+    $tb.FontFamily = $GlyphFont; $tb.FontSize = $size
+    $tb.Foreground = New-Object Windows.Media.SolidColorBrush $color
+    if ($glow) { $e = New-Object Windows.Media.Effects.DropShadowEffect; $e.Color = $color; $e.BlurRadius = 8; $e.ShadowDepth = 0; $tb.Effect = $e }
+    $tb.Opacity = 0
+    $rt = $null
+    if ($vr -ne 0) { $rt = New-Object Windows.Media.RotateTransform; $tb.RenderTransformOrigin = New-Object Windows.Point 0.5, 0.5; $tb.RenderTransform = $rt }
+    [Windows.Controls.Canvas]::SetLeft($tb, $x); [Windows.Controls.Canvas]::SetTop($tb, $y)
+    [void]$canvas.Children.Add($tb)
+    [void]$script:Particles.Add([pscustomobject]@{ Kind = 'glyph'; El = $tb; Canvas = $canvas; X = $x; Y = $y; Vx = $vx; Vy = $vy; Life = 0.0; Span = $span
+                                                   MaxOp = $maxOp; Vr = $vr; RT = $rt; Rot = 0.0; Sway = $sway; Ph = $rndE.NextDouble() * 6.28; R0 = 0.0; R1 = 0.0 })
+}
+function Add-Streak($canvas) {
+    $w = $canvas.ActualWidth; $h = $canvas.ActualHeight
+    $fromLeft = $rndE.Next(2) -eq 0
+    $x = if ($fromLeft) { $rndE.NextDouble() * $w * 0.6 } else { $w * 0.4 + $rndE.NextDouble() * $w * 0.6 }
+    $y = $rndE.NextDouble() * $h * 0.5
+    $speed = 220 + $rndE.NextDouble() * 220
+    $vx = if ($fromLeft) { $speed } else { -$speed }; $vy = $speed * (0.35 + $rndE.NextDouble() * 0.35)
+    $lg = New-Object Windows.Media.LinearGradientBrush
+    $lg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.Color]::FromArgb(0, 255, 255, 255)), 0))
+    $lg.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.Color]::FromArgb(255, 255, 255, 255)), 1))
+    if ($fromLeft) { $lg.StartPoint = New-Object Windows.Point 0, 0; $lg.EndPoint = New-Object Windows.Point 1, 1 }
+    else { $lg.StartPoint = New-Object Windows.Point 1, 0; $lg.EndPoint = New-Object Windows.Point 0, 1 }
+    $ln = New-Object Windows.Shapes.Line
+    $ln.Stroke = $lg; $ln.StrokeThickness = 1.8; $ln.StrokeEndLineCap = 'Round'
+    $ln.Effect = New-Glow '#FFFFFF' 6 0.9
+    [void]$canvas.Children.Add($ln)
+    [void]$script:Particles.Add([pscustomobject]@{ Kind = 'streak'; El = $ln; Canvas = $canvas; X = $x; Y = $y; Vx = $vx; Vy = $vy; Life = 0.0
+                                                   Span = 0.7 + $rndE.NextDouble() * 0.5; MaxOp = 1.0; Vr = 0; RT = $null; Rot = 0.0; Sway = 0; Ph = 0; R0 = 0.0; R1 = 0.0 })
+}
+function Add-Ripple($canvas, $gauge, [double]$growth, $color, [double]$span, [double]$maxOp) {
+    $pt = $gauge.Grid.TranslatePoint((New-Object Windows.Point $gauge.C, $gauge.C), $canvas)
+    $el = New-Object Windows.Shapes.Ellipse
+    $el.Stroke = New-Object Windows.Media.SolidColorBrush $color; $el.StrokeThickness = 1.5
+    $el.Opacity = 0
+    [void]$canvas.Children.Add($el)
+    [void]$script:Particles.Add([pscustomobject]@{ Kind = 'ripple'; El = $el; Canvas = $canvas; X = $pt.X; Y = $pt.Y; Vx = 0; Vy = 0; Life = 0.0
+                                                   Span = $span; MaxOp = $maxOp; Vr = 0; RT = $null; Rot = 0.0; Sway = 0; Ph = 0
+                                                   R0 = $gauge.R * 0.95; R1 = $gauge.R * $growth })
+}
+function Clear-Particles {
+    foreach ($p in $script:Particles) { $p.Canvas.Children.Remove($p.El) }
+    $script:Particles.Clear()
+}
+
+function Update-Particles([double]$t, [double]$dt) {
+    $w = $ui.Embers.ActualWidth; $h = $ui.Embers.ActualHeight
+    if ($w -lt 50) { return }
+    $lvl = $script:Level; $nx = $script:Next; $cnt = $script:Particles.Count
+    $gaugeCount = $script:Gauges.Count
+
+    if ($lvl -eq 3) {
+        # runes rise like embers
+        if ($t -ge $nx.Glyph -and $cnt -lt 14) {
+            $nx.Glyph = $t + 0.35 + $rndE.NextDouble() * 0.6
+            $col = if ($rndE.Next(3) -eq 0) { New-Color '#FF7FF5E8' } else { New-Color '#FFD7B8FF' }
+            Add-Glyph $ui.Embers $Runes (12 + $rndE.NextDouble() * ($w - 24)) ($h - 12) 0 (-(14 + $rndE.NextDouble() * 18)) (9 + $rndE.Next(6)) $col (4 + $rndE.NextDouble() * 3) 0.6 0 $true 6
+        }
+    }
+    elseif ($lvl -eq 4) {
+        # pastel sparkles drift up and twirl; the odd shooting star; ripples from the gauges
+        if ($t -ge $nx.Glyph -and $cnt -lt 40) {
+            $nx.Glyph = $t + 0.08 + $rndE.NextDouble() * 0.15
+            Add-Glyph $ui.Embers ($FeySet + $FeySet + $Runes) (10 + $rndE.NextDouble() * ($w - 20)) ($h - 10 - $rndE.NextDouble() * $h * 0.4) `
+                      (($rndE.NextDouble() - 0.5) * 16) (-(12 + $rndE.NextDouble() * 24)) (8 + $rndE.NextDouble() * 8) (Get-HueColor ($rndE.NextDouble() * 360) 0.35 1) `
+                      (3 + $rndE.NextDouble() * 3) 0.75 (($rndE.NextDouble() - 0.5) * 80) ($rndE.Next(3) -eq 0) 8
+        }
+        if ($t -ge $nx.Streak) { $nx.Streak = $t + 2 + $rndE.NextDouble() * 2.5; Add-Streak $ui.Embers }
+        if ($t -ge $nx.Ripple -and $gaugeCount) {
+            $nx.Ripple = $t + 1.2 + $rndE.NextDouble() * 1.4
+            Add-Ripple $ui.Embers $script:Gauges[$rndE.Next($gaugeCount)] 1.9 (Get-HueColor ($rndE.NextDouble() * 360) 0.45 1) 1.8 0.6
+        }
+    }
+    elseif ($lvl -eq 5) {
+        # everything, everywhere, all at once; a third of it on top of the numbers
+        for ($k = 0; $k -lt 3 -and $script:Particles.Count -lt 95; $k++) {
+            $ang = $rndE.NextDouble() * 2 * [math]::PI; $spd = 20 + $rndE.NextDouble() * 80
+            $onTop = $rndE.NextDouble() -lt 0.33
+            Add-Glyph $(if ($onTop) { $ui.Chaos } else { $ui.Embers }) $WildSet ($rndE.NextDouble() * $w) ($rndE.NextDouble() * $h) `
+                      ([math]::Cos($ang) * $spd) ([math]::Sin($ang) * $spd) (8 + $rndE.NextDouble() * 16) (Get-HueColor ($rndE.NextDouble() * 360) 0.6 1) `
+                      (1.5 + $rndE.NextDouble() * 2) $(if ($onTop) { 0.5 } else { 0.9 }) (($rndE.NextDouble() - 0.5) * 600) ($rndE.Next(5) -eq 0) 0
+        }
+        if ($t -ge $nx.Streak) { $nx.Streak = $t + 0.25 + $rndE.NextDouble() * 0.45; Add-Streak $(if ($rndE.Next(2) -eq 0) { $ui.Chaos } else { $ui.Embers }) }
+        if ($t -ge $nx.Ripple -and $gaugeCount) {
+            $nx.Ripple = $t + 0.2 + $rndE.NextDouble() * 0.25
+            Add-Ripple $ui.Chaos $script:Gauges[$rndE.Next($gaugeCount)] 2.6 (Get-HueColor ($rndE.NextDouble() * 360) 0.6 1) 1.4 0.45
+        }
+        if ($t -ge $nx.Burst) {
+            # sparkle burst: a ring of glyphs explodes from a random point
+            $nx.Burst = $t + 1.2 + $rndE.NextDouble() * 1.3
+            $bx = 30 + $rndE.NextDouble() * ($w - 60); $by = 30 + $rndE.NextDouble() * ($h - 60); $hue = $rndE.NextDouble() * 360
+            $cv = if ($rndE.Next(2) -eq 0) { $ui.Chaos } else { $ui.Embers }
+            for ($k = 0; $k -lt 14; $k++) {
+                $ang = $k / 14 * 2 * [math]::PI; $spd = 90 + $rndE.NextDouble() * 60
+                Add-Glyph $cv $FeySet $bx $by ([math]::Cos($ang) * $spd) ([math]::Sin($ang) * $spd) (10 + $rndE.NextDouble() * 6) (Get-HueColor ($hue + $k * 25) 0.6 1) 1.2 0.85 360 $false 0
+            }
+        }
+    }
+
+    for ($i = $script:Particles.Count - 1; $i -ge 0; $i--) {
+        $p = $script:Particles[$i]; $p.Life += $dt
+        if ($p.Life -ge $p.Span) { $p.Canvas.Children.Remove($p.El); $script:Particles.RemoveAt($i); continue }
+        $f = $p.Life / $p.Span
+        switch ($p.Kind) {
+            'glyph' {
+                $p.X += $p.Vx * $dt; $p.Y += $p.Vy * $dt
+                [Windows.Controls.Canvas]::SetLeft($p.El, $p.X + $p.Sway * [math]::Sin($t * 1.3 + $p.Ph))
+                [Windows.Controls.Canvas]::SetTop($p.El, $p.Y)
+                if ($p.RT) { $p.Rot += $p.Vr * $dt; $p.RT.Angle = $p.Rot }
+                $p.El.Opacity = $p.MaxOp * [math]::Sin([math]::PI * $f)
+            }
+            'streak' {
+                $p.X += $p.Vx * $dt; $p.Y += $p.Vy * $dt
+                $p.El.X1 = $p.X - $p.Vx * 0.13; $p.El.Y1 = $p.Y - $p.Vy * 0.13; $p.El.X2 = $p.X; $p.El.Y2 = $p.Y
+                $p.El.Opacity = $p.MaxOp * (1 - $f)
+            }
+            'ripple' {
+                $r = $p.R0 + ($p.R1 - $p.R0) * $f
+                $p.El.Width = 2 * $r; $p.El.Height = 2 * $r
+                [Windows.Controls.Canvas]::SetLeft($p.El, $p.X - $r); [Windows.Controls.Canvas]::SetTop($p.El, $p.Y - $r)
+                $p.El.Opacity = $p.MaxOp * (1 - $f)
+            }
+        }
+    }
+}
 
 # ---------------------------------------------------------------- oracle (Eldritch and up)
 $script:LastOmen = ''; $script:NextOmen = [DateTime]::MinValue
@@ -1340,7 +1185,6 @@ $script:Level = 2
 $script:LevelItems = @()
 function Set-Mysticism([int]$lvl) {
     $lvl = [math]::Max(0, [math]::Min($MaxLevel, $lvl)); $script:Level = $lvl
-    $script:Fps = if ($lvl -ge 3) { 60 } else { 30 }
     $vis = { param($b) if ($b) { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed } }
 
     foreach ($x in $script:Labeled) { $x.El.Text = $x.T[[math]::Min($lvl, $x.T.Count - 1)] }
@@ -1355,10 +1199,17 @@ function Set-Mysticism([int]$lvl) {
     $ui.Embers.Visibility = & $vis ($lvl -ge 3)
     $ui.Chaos.Visibility  = & $vis ($lvl -eq 5)
     $ui.Omen.Visibility   = & $vis ($lvl -ge 3)
-    [ArcaneFx]::SetLevel($lvl)    # clears particles, restores Wild Magic recolouring, (un)hooks the frame engine
+    Clear-Particles
+    $script:Next = @{ Glyph = 0.0; Streak = 0.0; Ripple = 0.0; Burst = 0.0 }
+
+    # restore anything Wild Magic recolours
+    $bs = $ui.Shell.BorderBrush.GradientStops
+    for ($i = 0; $i -lt $bs.Count; $i++) { $bs[$i].Color = $script:OrigBorder[$i] }
+    $ui.Shell.Background.GradientStops[0].Color = $script:OrigBg
+    $ui.Shell.Effect.Color = $script:OrigShell
     foreach ($rt in $script:RainbowTargets) { $rt.El.Foreground = if ($lvl -eq 5) { $script:Rainbow } else { $rt.Orig } }
 
-    $ui.Shell.Effect.Opacity = if ($SolidMode) { 0 } else { @(0.12, 0.35, 0.6, 0.9, 1, 1)[$lvl] }
+    $ui.Shell.Effect.Opacity = @(0.12, 0.35, 0.6, 0.9, 1, 1)[$lvl]
     $ui.Title.Effect.Opacity = @(0, 0.5, 0.95, 1, 1, 1)[$lvl]
 
     $bt = $ui.Shell.BorderBrush.RelativeTransform    # border colours circle the frame from Eldritch up
@@ -1392,7 +1243,7 @@ function Set-Mysticism([int]$lvl) {
 }
 
 # ---------------------------------------------------------------- layout + abstract toggles
-$VerticalWidth = 292 + 2 * $Pad; $HorizontalWidth = 848 + 2 * $Pad
+$VerticalWidth = 320; $HorizontalWidth = 876
 $script:IsHorizontal = $false; $script:IsAbstract = $false
 function Set-Layout([bool]$h) {
     $script:IsHorizontal = $h
@@ -1478,10 +1329,7 @@ $win.Add_SizeChanged({
         if ($win.Top + $win.ActualHeight -gt $bottom) { $win.Top = [math]::Max($vs.T, $bottom - $win.ActualHeight) }
     }
 })
-$win.Add_SourceInitialized({
-    try { [ArcaneAspect]::Attach($win); if ($SolidMode) { [ArcaneAspect]::RoundCorners($win) } } catch { Write-UiError $_ }
-})
-if ($SolidMode) { $ui.Shell.Effect.BlurRadius = 0 }
+$win.Add_SourceInitialized({ try { [ArcaneAspect]::Attach($win) } catch { Write-UiError $_ } })
 
 # drag to move; double-click to cycle the mysticism level
 $win.Add_MouseLeftButtonDown({
@@ -1506,9 +1354,6 @@ $miHoriz = New-Object Windows.Controls.MenuItem; $miHoriz.Header = 'Horizontal l
 $miHoriz.Add_Click({ Set-Layout $miHoriz.IsChecked })
 $miAbs = New-Object Windows.Controls.MenuItem; $miAbs.Header = 'Abstract (gauges shape-shift)'; $miAbs.IsCheckable = $true
 $miAbs.Add_Click({ Set-Abstract $miAbs.IsChecked })
-$script:Relaunch = $false; $script:SolidNext = $SolidMode
-$miSolid = New-Object Windows.Controls.MenuItem; $miSolid.Header = 'Solid window (smoother on laptops; restarts)'; $miSolid.IsCheckable = $true; $miSolid.IsChecked = $SolidMode
-$miSolid.Add_Click({ $script:SolidNext = $miSolid.IsChecked; $script:Relaunch = $true; $win.Close() })
 $miSize = New-Object Windows.Controls.MenuItem; $miSize.Header = 'Reset size'
 $miSize.Add_Click({ $script:Scale = 1.0; Update-Aspect })
 $miTop = New-Object Windows.Controls.MenuItem; $miTop.Header = 'Always on top'; $miTop.IsCheckable = $true; $miTop.IsChecked = $win.Topmost
@@ -1519,7 +1364,7 @@ $miData = New-Object Windows.Controls.MenuItem; $miData.Header = 'Open stats fol
 $miData.Add_Click({ Start-Process explorer.exe $AppDir })
 $miClose = New-Object Windows.Controls.MenuItem; $miClose.Header = 'Dismiss the spirits (close)'
 $miClose.Add_Click({ $win.Close() })
-foreach ($m in $miMyst, $miHoriz, $miAbs, $miSolid, $miSize, $miTop, $miStart, $miData) { [void]$menu.Items.Add($m) }
+foreach ($m in $miMyst, $miHoriz, $miAbs, $miSize, $miTop, $miStart, $miData) { [void]$menu.Items.Add($m) }
 [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
 [void]$menu.Items.Add($miClose)
 $win.ContextMenu = $menu
@@ -1581,20 +1426,7 @@ function Update-FromStats($s) {
         $script:NextOmen = [DateTime]::Now.AddSeconds(@(0, 0, 0, 9, 6, 2.5)[$lvl])
     }
     $prefix = @('updated', 'attuned', 'attuned', 'the veil is thin', 'the fey are near', 'REALITY IS OPTIONAL')[$lvl]
-    $fps = [ArcaneFx]::Fps
-    $extra = ''
-    if ($lvl -ge 3 -and $fps -gt 0) { $extra += '  ·  {0:0} fps' -f $fps }
-    if ($RenderTier -eq 0) { $extra += '  ·  software rendering' }
-    $ui.Status.Text = $prefix + '  ·  ' + (Get-Date).ToString('HH:mm:ss') + $extra + '  ·  right-click for options'
-
-    # widget health for remote diagnosis (e.g. by another Claude session)
-    try {
-        $info = [ordered]@{ timestamp = (Get-Date).ToString('o'); level = $lvl; levelName = $LevelNames[$lvl]
-                            fps = $(if ($lvl -ge 3) { [math]::Round($fps, 1) } else { $null }); renderTier = $RenderTier
-                            horizontal = $script:IsHorizontal; abstract = $script:IsAbstract; scale = [math]::Round($script:Scale, 2)
-                            particles = $ui.Embers.Children.Count + $ui.Chaos.Children.Count }
-        [IO.File]::WriteAllText($WidgetInfoPath, ($info | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
-    } catch {}
+    $ui.Status.Text = $prefix + '  ·  ' + (Get-Date).ToString('HH:mm:ss') + '  ·  right-click for options'
 }
 
 $dataTimer = New-Object Windows.Threading.DispatcherTimer
@@ -1614,12 +1446,38 @@ $animTimer.Interval = [TimeSpan]::FromMilliseconds(40)
 $animTimer.Add_Tick({
     try {
         $t = $script:Clock.Elapsed.TotalSeconds; $dt = [math]::Min(0.2, $t - $script:LastT); $script:LastT = $t
-        # (motes, glows, wobble, rainbow and particles run in [ArcaneFx] on every screen frame)
+        $lvl = $script:Level
+        $mfac = @(0, 0, 0, 1, 1.8, 5)[$lvl]
         foreach ($gauge in $script:Gauges) {
             $d = $gauge.Target - $gauge.Disp
             if ([math]::Abs($d) -gt 0.05) { $gauge.Disp += $d * 0.14; Update-GaugeVisual $gauge }
             elseif (-not $gauge.Arc.Data) { Update-GaugeVisual $gauge }
-            $gauge.Fx.Disp = $gauge.Disp
+            if ($lvl -ge 3) {
+                $gauge.A1 += $dt * (25 + $gauge.Disp * 3.2) * $mfac     # degrees per second, faster under load
+                $gauge.A2 -= $dt * (12 + $gauge.Disp * 1.2) * $mfac
+                $r1 = $gauge.A1 * [math]::PI / 180; $r2 = $gauge.A2 * [math]::PI / 180
+                [Windows.Controls.Canvas]::SetLeft($gauge.Mote1, $gauge.C + $gauge.R * [math]::Sin($r1) - 2.5)
+                [Windows.Controls.Canvas]::SetTop($gauge.Mote1,  $gauge.C - $gauge.R * [math]::Cos($r1) - 2.5)
+                [Windows.Controls.Canvas]::SetLeft($gauge.Mote2, $gauge.C + $gauge.RR * [math]::Sin($r2) - 1.5)
+                [Windows.Controls.Canvas]::SetTop($gauge.Mote2,  $gauge.C - $gauge.RR * [math]::Cos($r2) - 1.5)
+                $gauge.Glow.BlurRadius = 12 + 7 * (1 + [math]::Sin($t * (1.2 + $gauge.Disp / 18) * [math]::Max(1, $mfac / 2)))
+            }
+            if ($lvl -ge 4) {
+                $ph = $gauge.Phase
+                if ($lvl -eq 4) {
+                    $gauge.TransT.X = 0; $gauge.TransT.Y = 3 * [math]::Sin($t * 1.6 + $ph)
+                    $gauge.RotT.Angle = 2 * [math]::Sin($t * 1.1 + $ph)
+                    $sc = 1 + 0.02 * [math]::Sin($t * 2 + $ph)
+                } else {
+                    $gauge.TransT.X = 5 * [math]::Sin($t * 1.7 + $ph); $gauge.TransT.Y = 5 * [math]::Cos($t * 2.2 + $ph)
+                    $gauge.RotT.Angle = 10 * [math]::Sin($t * 2.3 + $ph)
+                    $sc = 1 + 0.08 * [math]::Sin($t * 3.1 + $ph)
+                    $col = Get-HueColor ($t * 140 + $ph * 57 + $gauge.Disp * 2) 0.65 1
+                    $gauge.Brush.Color = $col; $gauge.Glow.Color = $col
+                }
+                $gauge.ScaleT.ScaleX = $sc; $gauge.ScaleT.ScaleY = $sc
+                $gauge.MoteGlow.Color = $gauge.Brush.Color
+            } elseif ($lvl -eq 3) { $gauge.MoteGlow.Color = $gauge.Brush.Color }
             if ($script:IsAbstract) {
                 if ($t -ge $gauge.NextMorph) {     # shape-shift to a different random form
                     $next = $rndE.Next($gauge.Layers.Count - 1); if ($next -ge $gauge.Form) { $next++ }
@@ -1629,6 +1487,14 @@ $animTimer.Add_Tick({
                 Update-AltForms $gauge $t
             }
         }
+        if ($lvl -eq 5) {
+            $script:Rainbow.Color = Get-HueColor ($t * 90) 0.45 1
+            $bs = $ui.Shell.BorderBrush.GradientStops
+            $bs[0].Color = Get-HueColor ($t * 160) 0.7 1; $bs[1].Color = Get-HueColor ($t * 160 + 120) 0.7 0.6; $bs[2].Color = Get-HueColor ($t * 160 + 240) 0.7 1
+            $ui.Shell.Background.GradientStops[0].Color = Get-HueColor ($t * 35) 0.75 0.32 242
+            $ui.Shell.Effect.Color = Get-HueColor ($t * 160 + 60) 0.8 1
+        }
+        if ($lvl -ge 3) { Update-Particles $t $dt }
     } catch { Write-UiError $_ }
 })
 
@@ -1642,12 +1508,9 @@ $win.Add_Closing({
     $sync.Stop = $true
     $dataTimer.Stop(); $animTimer.Stop()
     try { @{ Left = $win.Left; Top = $win.Top; Scale = $script:Scale; Topmost = $win.Topmost; Mysticism = $script:Level
-                Horizontal = $script:IsHorizontal; Abstract = $script:IsAbstract; Solid = $script:SolidNext } | ConvertTo-Json | Set-Content -Path $SettingsPath -Encoding UTF8 } catch {}
+                Horizontal = $script:IsHorizontal; Abstract = $script:IsAbstract } | ConvertTo-Json | Set-Content -Path $SettingsPath -Encoding UTF8 } catch {}
 })
 
 [void]$win.ShowDialog()
 try { $null = $ps.BeginStop($null, $null) } catch {}
-try { $mutex.ReleaseMutex(); $mutex.Dispose() } catch {}
-if ($script:Relaunch) {   # Solid window toggled: start a fresh copy, which reads the saved settings
-    Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`""
-}
+try { $mutex.ReleaseMutex() } catch {}

@@ -36,13 +36,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\ArcaneMonitor.ps1
 - **Abstract** (right-click toggle, or `-Abstract`): every gauge shape-shifts every 6–12 s, spinning and swelling into a different
   chart: **ring**, **bar chart** of the last 14 readings, **pie**, **liquid orb** that fills up and sloshes, or **sunburst** of
   24 rays that light up. The number always stays in the centre. Works with every mysticism level.
-- **Solid window** (right-click toggle, or `-Solid`; the widget restarts itself): draws a normal opaque window
-  (rounded corners on Windows 11) instead of a see-through one. A see-through window is copied back from the GPU
-  on every frame, which can be very slow, especially on dual-GPU laptops. Solid mode is much faster; the only loss
-  is the soft outer glow. Try it if the widget stutters.
-- **Performance readout:** at Eldritch and above the footer shows the widget's frame rate. Every second the widget writes
-  `%LOCALAPPDATA%\ArcaneMonitor\widget.json` with its level, fps, rendering tier (0 = software only, 2 = full GPU),
-  particle count and layout settings.
 - **Resize** by dragging any edge or corner. Everything scales together and keeps its proportions.
   Right-click → *Reset size* restores the default. The size is remembered.
 - **Drag** anywhere to move it. The position is remembered.
