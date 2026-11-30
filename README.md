@@ -7,6 +7,11 @@ Shows:
 - **Mind · cpu**: usage % (same counter as Task Manager), plus temperature if a sensor source is available
 - **Well · memory**: usage %, used / total GB
 - **The Eye(s) · gpu**: one gauge per graphics card (1, 2 or more) with usage % and VRAM used / total
+- **Tempo · fps**: frames per second of the app in the foreground (your game). The ring fills once at 60 fps, then
+  **overclocks**, lapping again in hotter colours: yellow to 120, orange to 180, red to 240 and hot purple to 300 (the number keeps
+  counting past 300). While overclocked, lightning in the lap's colour crackles off the ring and an electrified `⚡ OVERCLOCKED ⚡ x2`-`x5`
+  line flickers above the status line.
+  With one GPU the FPS gauge sits beside it; with two or more it gets its own row.
 - **Embers · temperature**: CPU, each GPU, and the ACPI motherboard zone (`~`)
 - **Flux · disk**: read / write rate with a 60-second sparkline
 - **Ether · network**: down / up rate with a 60-second sparkline
@@ -43,6 +48,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\ArcaneMonitor.ps1
 - Only one copy runs at a time.
 - Start at sign-in from the command line: `.\ArcaneMonitor.ps1 -InstallStartup` (undo with `-UninstallStartup`).
 
+## Game FPS
+
+FPS comes from Windows' own frame events (ETW: DXGI and D3D9 `Present` calls), counted per process, for whichever window is in front.
+Windows only lets **administrators or members of "Performance Log Users"** start that trace; otherwise the gauge says `locked`.
+It reads the process that owns the foreground window (the same rule as PresentMon-based overlays such as Legion Space's), so
+Electron apps that draw from a helper process read near 0, and so does the widget itself (see-through WPF windows don't present frames).
+- One-time fix: right-click → *Game FPS* → *Unlock game FPS*. It asks for admin once, adds you to Performance Log Users,
+  and works after you **sign out and back in**. (Running the widget as administrator also works.)
+- Right-click → *Game FPS* → *Preview overclock* (or `-FpsDemo`) sweeps the gauge 0 → 320 → 0 to show the laps and lightning.
+- DX9/10/11/12 games, and Vulkan/OpenGL games that present through DXGI (the NVIDIA default on Windows 11), are counted.
+
 ## Temperatures
 
 Windows has no built-in way to read the real CPU temperature; that needs a kernel driver.
@@ -67,7 +83,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\ArcaneMonitor.ps1 -Snapsho
 
 JSON shape: `cpu{name,threads,usagePct,tempC,tempSource}`, `memory{usedBytes,totalBytes,usagePct}`,
 `disk{readBytesPerSec,writeBytesPerSec}`, `network{recvBytesPerSec,sentBytesPerSec}`,
-`gpus[{name,luid,usagePct,vramUsedBytes,vramTotalBytes,tempC,tempSource,powerW}]`, `thermalZonesC[]`, `sources{}`.
+`gpus[{name,luid,usagePct,vramUsedBytes,vramTotalBytes,tempC,tempSource,powerW}]`, `fps{value,process,pid,source}` (or `{value:null,error}`),
+`thermalZonesC[]`, `sources{}`.
 
 ## How it works (for editing)
 

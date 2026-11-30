@@ -27,7 +27,8 @@ param(
     [switch]$UninstallStartup,
     [ValidateRange(-1, 5)][int]$Mysticism = -1,  # 0 Mundane, 1 Veiled, 2 Arcane, 3 Eldritch, 4 Fey, 5 Wild Magic (-1 = last used)
     [switch]$Horizontal,                         # start in the wide layout (omit = last used; the menu toggles it)
-    [switch]$Abstract                            # start with gauges morphing between chart types (omit = last used)
+    [switch]$Abstract,                           # start with gauges morphing between chart types (omit = last used)
+    [switch]$FpsDemo                             # start with the FPS gauge sweeping 0-200 to preview the overclock laps
 )
 
 $ErrorActionPreference = 'Stop'
@@ -308,6 +309,7 @@ $Collector = {
                 disk      = [ordered]@{ readBytesPerSec = [math]::Round($dr); writeBytesPerSec = [math]::Round($dw) }
                 network   = [ordered]@{ recvBytesPerSec = [math]::Round($nr); sentBytesPerSec = [math]::Round($ns) }
                 gpus      = $gpuOut
+                fps       = $Sync.Fps
                 thermalZonesC = @($tz)
                 sources   = [ordered]@{ nvidiaSmi = [bool]$smi; libreHardwareMonitor = [bool]$lhm }
             }
@@ -401,6 +403,179 @@ if (-not ('ArcaneAspect' -as [type])) {
                                                               ([Windows.DependencyObject].Assembly.Location), ([System.Xaml.XamlReader].Assembly.Location)
 }
 
+# Game FPS: counts Present calls (DXGI + D3D9) per process from a real-time ETW session and
+# reports the rate for the process that owns the foreground window. Starting an ETW session
+# needs admin or membership of "Performance Log Users"; Start() returns the reason if not.
+$FpsSource = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class ArcaneFps {
+    const string SessionName = "ArcaneMonitorFps";
+    const int PropsSize = 120, NameBytes = 1024;
+    const ulong InvalidHandle = 0xFFFFFFFFFFFFFFFF;
+    static readonly Guid DxgiGuid = new Guid("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
+    static readonly Guid D3d9Guid = new Guid("783ACA0A-790E-4D7F-8451-AA850511C6B9");
+    static readonly Guid DxgKrnlGuid = new Guid("802EC45A-1E99-4B83-9920-87C98277BA9D");
+    static ulong Session; static bool Wide;
+    static Dictionary<int, long> Flips = new Dictionary<int, long>();
+    static Dictionary<int, double> FlipRates = new Dictionary<int, double>();
+    public static long FlipEvents;
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void RecordCallback(IntPtr record);
+    [StructLayout(LayoutKind.Sequential)] struct EVENT_TRACE_HEADER { public ushort Size, FieldTypeFlags; public uint Version, ThreadId, ProcessId; public long TimeStamp; public Guid Guid; public uint KernelTime, UserTime; }
+    [StructLayout(LayoutKind.Sequential)] struct EVENT_TRACE { public EVENT_TRACE_HEADER Header; public uint InstanceId, ParentInstanceId; public Guid ParentGuid; public IntPtr MofData; public uint MofLength, ClientContext; }
+    [StructLayout(LayoutKind.Sequential)] struct SYSTEMTIME { public ushort A, B, C, D, E, F, G, H; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct TIME_ZONE_INFORMATION {
+        public int Bias; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string StandardName; public SYSTEMTIME StandardDate; public int StandardBias;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DaylightName; public SYSTEMTIME DaylightDate; public int DaylightBias; }
+    [StructLayout(LayoutKind.Sequential)] struct TRACE_LOGFILE_HEADER {
+        public uint BufferSize, Version, ProviderVersion, NumberOfProcessors; public long EndTime;
+        public uint TimerResolution, MaximumFileSize, LogFileMode, BuffersWritten; public Guid LogInstanceGuid;
+        public IntPtr LoggerName, LogFileName; public TIME_ZONE_INFORMATION TimeZone;
+        public long BootTime, PerfFreq, StartTime; public uint ReservedFlags, BuffersLost; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct EVENT_TRACE_LOGFILE {
+        [MarshalAs(UnmanagedType.LPWStr)] public string LogFileName; [MarshalAs(UnmanagedType.LPWStr)] public string LoggerName;
+        public long CurrentTime; public uint BuffersRead, ProcessTraceMode; public EVENT_TRACE CurrentEvent; public TRACE_LOGFILE_HEADER LogfileHeader;
+        public IntPtr BufferCallback; public uint BufferSize, Filled, EventsLost; public RecordCallback EventRecordCallback;
+        public uint IsKernelTrace; public IntPtr Context; }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern uint StartTraceW(out ulong handle, string name, IntPtr props);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern uint ControlTraceW(ulong handle, string name, IntPtr props, uint code);
+    [DllImport("advapi32.dll")] static extern uint EnableTraceEx2(ulong handle, ref Guid provider, uint control, byte level, ulong any, ulong all, uint timeout, IntPtr p);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ulong OpenTraceW(ref EVENT_TRACE_LOGFILE log);
+    [DllImport("advapi32.dll")] static extern uint ProcessTrace(ulong[] handles, uint count, IntPtr start, IntPtr end);
+    [DllImport("advapi32.dll")] static extern uint CloseTrace(ulong handle);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
+    static readonly object Gate = new object();
+    static readonly RecordCallback Callback = OnEvent;     // kept alive for the native side
+    static Dictionary<int, long> Counts = new Dictionary<int, long>();
+    static Dictionary<int, double> Rates = new Dictionary<int, double>();
+    static Stopwatch Watch = Stopwatch.StartNew();
+    static double LastT;
+    static ulong Consumer = InvalidHandle;
+    public static bool Running;
+    public static long Presents;
+
+    static void Fill(IntPtr p) {
+        Marshal.Copy(new byte[PropsSize + NameBytes], 0, p, PropsSize + NameBytes);
+        Marshal.WriteInt32(p, 0, PropsSize + NameBytes);   // Wnode.BufferSize
+        Marshal.WriteInt32(p, 40, 1);                       // Wnode.ClientContext = QPC clock
+        Marshal.WriteInt32(p, 44, 0x00020000);              // WNODE_FLAG_TRACED_GUID
+        Marshal.WriteInt32(p, 48, 64);                      // BufferSize (KB)
+        Marshal.WriteInt32(p, 52, 4);                       // MinimumBuffers
+        Marshal.WriteInt32(p, 56, 16);                      // MaximumBuffers
+        Marshal.WriteInt32(p, 64, 0x100 | 0x10);            // EVENT_TRACE_REAL_TIME_MODE | USE_MS_FLUSH_TIMER
+        Marshal.WriteInt32(p, 68, 100);                     // FlushTimer: deliver events every 100 ms (not in 1 s bursts)
+        Marshal.WriteInt32(p, 116, PropsSize);              // LoggerNameOffset
+    }
+    static string Describe(uint err) {
+        if (err == 5) return "access denied (needs admin or the Performance Log Users group)";
+        return "ETW error " + err;
+    }
+    public static string Start() {
+        if (Running) return null;
+        IntPtr p = Marshal.AllocHGlobal(PropsSize + NameBytes);
+        ulong session = 0; uint err = 0;
+        try {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                Fill(p);
+                err = StartTraceW(out session, SessionName, p);
+                if (err == 183) { Fill(p); ControlTraceW(0, SessionName, p, 1); continue; }   // left over from a killed copy
+                break;
+            }
+            if (err != 0) return Describe(err);
+            Guid g = DxgiGuid;
+            err = EnableTraceEx2(session, ref g, 1, 4, ulong.MaxValue, 0, 0, IntPtr.Zero);
+            if (err != 0) { Stop(); return "could not enable DXGI events: " + Describe(err); }
+            g = D3d9Guid;
+            EnableTraceEx2(session, ref g, 1, 4, ulong.MaxValue, 0, 0, IntPtr.Zero);
+            // kernel flips: DWM's screen redraws (Flip_Info 168, FlipMultiPlaneOverlay_Info 252).
+            // Try the narrow Base|Present keywords first; Sample() widens to all keywords if no flips arrive.
+            g = DxgKrnlGuid;
+            EnableTraceEx2(session, ref g, 1, 4, 0x8000001UL, 0, 0, IntPtr.Zero);
+            Session = session; Wide = false;
+        } finally { Marshal.FreeHGlobal(p); }
+
+        var log = new EVENT_TRACE_LOGFILE();
+        log.LoggerName = SessionName;
+        log.ProcessTraceMode = 0x100 | 0x10000000;          // REAL_TIME | EVENT_RECORD
+        log.EventRecordCallback = Callback;
+        Consumer = OpenTraceW(ref log);
+        if (Consumer == InvalidHandle) { int e = Marshal.GetLastWin32Error(); Stop(); return "could not open the trace: " + Describe((uint)e); }
+        var th = new Thread(() => { try { ProcessTrace(new ulong[] { Consumer }, 1, IntPtr.Zero, IntPtr.Zero); } catch { } Running = false; });
+        th.IsBackground = true; th.Name = "ArcaneFps";
+        Running = true;
+        th.Start();
+        return null;
+    }
+    public static void Stop() {
+        if (Consumer != InvalidHandle) { CloseTrace(Consumer); Consumer = InvalidHandle; }
+        Session = 0;
+        IntPtr p = Marshal.AllocHGlobal(PropsSize + NameBytes);
+        try { Fill(p); ControlTraceW(0, SessionName, p, 1); } finally { Marshal.FreeHGlobal(p); }
+        Running = false;
+    }
+    static void OnEvent(IntPtr rec) {
+        // EVENT_RECORD.EventHeader: ProcessId @12, ProviderId @24, EventDescriptor.Id @40
+        int d1 = Marshal.ReadInt32(rec, 24);
+        int id = (ushort)Marshal.ReadInt16(rec, 40);
+        if (d1 == unchecked((int)0x802EC45A)) {
+            if (id != 168 && id != 252) return;
+            int fp = Marshal.ReadInt32(rec, 12);
+            lock (Gate) { long c; Flips.TryGetValue(fp, out c); Flips[fp] = c + 1; FlipEvents++; }
+            return;
+        }
+        bool present = (d1 == unchecked((int)0xCA11C036) && (id == 42 || id == 55))    // DXGI Present_Start / PresentMPO_Start
+                    || (d1 == 0x783ACA0A && id == 1);                                  // D3D9 Present_Start
+        if (!present) return;
+        int pid = Marshal.ReadInt32(rec, 12);
+        lock (Gate) { long c; Counts.TryGetValue(pid, out c); Counts[pid] = c + 1; Presents++; }
+    }
+    // Call about once a second: turns the counts since the last call into per-process rates.
+    public static void Sample() {
+        lock (Gate) {
+            double t = Watch.Elapsed.TotalSeconds, dt = t - LastT;
+            if (dt < 0.25) return;
+            LastT = t;
+            // rate over the last two samples (~2 s) so a late batch of events can't make it jump
+            Rates = Combine(PrevCounts, Counts, PrevDt + dt);
+            FlipRates = Combine(PrevFlips, Flips, PrevDt + dt);
+            PrevCounts = Counts; Counts = new Dictionary<int, long>();
+            PrevFlips = Flips; Flips = new Dictionary<int, long>();
+            PrevDt = dt;
+            Samples++;
+        }
+        // narrow kernel keywords gave no flips after a few seconds: listen to all of them instead
+        if (!Wide && Samples >= 4 && FlipEvents == 0 && Session != 0) {
+            Guid g = DxgKrnlGuid;
+            EnableTraceEx2(Session, ref g, 1, 4, ulong.MaxValue, 0, 0, IntPtr.Zero);
+            Wide = true;
+        }
+    }
+    static int Samples;
+    static Dictionary<int, long> PrevCounts = new Dictionary<int, long>(), PrevFlips = new Dictionary<int, long>();
+    static double PrevDt;
+    static Dictionary<int, double> Combine(Dictionary<int, long> a, Dictionary<int, long> b, double secs) {
+        var r = new Dictionary<int, double>();
+        foreach (var kv in a) r[kv.Key] = kv.Value / secs;
+        foreach (var kv in b) { double v; r.TryGetValue(kv.Key, out v); r[kv.Key] = v + kv.Value / secs; }
+        return r;
+    }
+    public static bool WideKernel { get { return Wide; } }
+    // screen redraws per second: flips issued by DWM (the desktop compositor)
+    public static double FlipRateOf(int pid) { lock (Gate) { double r; return FlipRates.TryGetValue(pid, out r) ? r : 0; } }
+    public static double RateOf(int pid) { lock (Gate) { double r; return Rates.TryGetValue(pid, out r) ? r : 0; } }
+    public static int ForegroundPid() { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return (int)pid; }
+}
+'@
+if (-not ('ArcaneFps' -as [type])) { Add-Type -TypeDefinition $FpsSource -Language CSharp }
+
+
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -462,6 +637,7 @@ if (-not ('ArcaneAspect' -as [type])) {
       <StackPanel x:Name="GpuBlock" Width="256">
         <TextBlock x:Name="GpuHeader" Style="{StaticResource Section}"/>
         <UniformGrid x:Name="GpuRow" Columns="2"/>
+        <Grid x:Name="FpsRow" Margin="0,4,0,0"/>
       </StackPanel>
       <StackPanel x:Name="InfoBlock" Width="256">
       <TextBlock x:Name="SecTemp" Style="{StaticResource Section}"/>
@@ -479,8 +655,16 @@ if (-not ('ArcaneAspect' -as [type])) {
         <TextBlock x:Name="NetB" FontFamily="$Mono" FontSize="11" Foreground="#B79BFF" HorizontalAlignment="Right"/>
       </Grid>
       </StackPanel>
-      <TextBlock x:Name="Status" FontFamily="$Serif" FontSize="9" Foreground="#625886" Margin="0,10,0,0"
-                 HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" Text="summoning the spirits&#x2026;"/>
+      <StackPanel x:Name="StatusBlock" Margin="0,10,0,0">
+        <!-- shown while the FPS gauge is overclocked (past 60), crackling above the normal status -->
+        <TextBlock x:Name="Zap" FontFamily="Segoe UI Symbol, $Serif" FontSize="11" FontWeight="Bold" Foreground="#9FF4FF"
+                   HorizontalAlignment="Center" Margin="0,0,0,3" Visibility="Collapsed">
+          <TextBlock.Effect><DropShadowEffect Color="#55E6FF" BlurRadius="12" ShadowDepth="0" Opacity="1"/></TextBlock.Effect>
+          <TextBlock.RenderTransform><TranslateTransform/></TextBlock.RenderTransform>
+        </TextBlock>
+        <TextBlock x:Name="Status" FontFamily="$Serif" FontSize="9" Foreground="#625886"
+                   HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" Text="summoning the spirits&#x2026;"/>
+      </StackPanel>
     </Grid>
     <Canvas x:Name="Chaos" IsHitTestVisible="False"/>
   </Grid>
@@ -493,7 +677,8 @@ $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x
 $ui = @{}
 foreach ($n in 'Scaler', 'Frame', 'Root', 'Shell', 'Stars', 'Arcana', 'Embers', 'Chaos', 'Sigil', 'Title', 'Subtitle', 'Omen', 'CoreRow', 'GpuHeader', 'GpuRow',
                'Body', 'HeadBlock', 'CoreBlock', 'CoreHeader', 'GpuBlock', 'InfoBlock',
-               'SecTemp', 'TempPanel', 'SecDisk', 'DiskSpark', 'DiskA', 'DiskB', 'SecNet', 'NetSpark', 'NetA', 'NetB', 'Status') { $ui[$n] = $win.FindName($n) }
+               'SecTemp', 'TempPanel', 'SecDisk', 'DiskSpark', 'DiskA', 'DiskB', 'SecNet', 'NetSpark', 'NetA', 'NetB', 'Status',
+               'FpsRow', 'StatusBlock', 'Zap') { $ui[$n] = $win.FindName($n) }
 
 # borderless but resizable from every edge
 $chrome = New-Object System.Windows.Shell.WindowChrome
@@ -730,11 +915,127 @@ function New-Gauge([string[]]$Labels, [double]$Size = 116, [int]$RuneOffset = 0)
                               BarRects = $barRects; BarBase = $bBase; BarMax = $r * 1.3; Pie = $pie; OrbFill = $orbFill; RO = $ro
                               SunLines = $sunLines; Lit = -1; Dim = $dim; Hist = (New-Object System.Collections.Generic.List[double])
                               C = $c; R = $r; RR = $rr; A1 = [double](Get-Random -Maximum 360); A2 = [double](Get-Random -Maximum 360)
-                              Disp = 0.0; Target = 0.0; HasValue = $false }
+                              Disp = 0.0; Target = 0.0; HasValue = $false; Kind = '' }
     [void]$script:Gauges.Add($obj)
     $obj
 }
+# value -> 0..100 for the charts (the FPS gauge counts one ring per 60 fps)
+function Get-GaugePct($gauge, [double]$v) { if ($gauge.Kind -eq 'fps') { $v / 60 * 100 } else { $v } }
+
+# ---- FPS gauge: 0-60 is the first lap; overclocking laps the ring again, each lap hotter, up to 300
+$FpsLap = 60
+# overclock laps 2-5: 61-120 yellow, 121-180 orange, 181-240 red, 241-300 hot purple
+$OverLaps = @(
+    @{ C = '#FFE14D'; Glow = '#FFF3A0'; Bolt = '#FFF8D0'; W = 4.2 },
+    @{ C = '#FF9A2E'; Glow = '#FFC27A'; Bolt = '#FFE2B8'; W = 3.6 },
+    @{ C = '#FF3B3B'; Glow = '#FF8A7A'; Bolt = '#FFD0C8'; W = 3.0 },
+    @{ C = '#D94DFF'; Glow = '#F2A0FF'; Bolt = '#F8DDFF'; W = 2.4 }
+)
+$FpsMaxLap = 1 + $OverLaps.Count      # 5 laps = 300 fps
+function Get-LapGeometry([double]$c, [double]$r, [double]$pct) {
+    if ($pct -ge 99.95) { return New-Object Windows.Media.EllipseGeometry -ArgumentList (New-Object Windows.Point $c, $c), $r, $r }
+    Get-ArcGeometry $c $r $pct
+}
+function Add-FpsParts($gauge) {
+    $ring = $gauge.Layers[0]; $sz = $gauge.Grid.Width
+    # each overclock lap is drawn over the last, a little thinner, so the earlier laps show at its edges
+    $arcs = @(for ($k = 0; $k -lt $OverLaps.Count; $k++) {
+        $spec = $OverLaps[$k]
+        $p = New-Object Windows.Shapes.Path
+        $p.Width = $sz; $p.Height = $sz; $p.Stroke = New-Brush $spec.C; $p.StrokeThickness = $spec.W
+        $p.StrokeStartLineCap = 'Round'; $p.StrokeEndLineCap = 'Round'; $p.Effect = New-Glow $spec.Glow 12 1
+        $ring.Children.Insert(4 + $k, $p)     # above lap 1, under the motes
+        $p
+    })
+    $sparks = New-Object Windows.Controls.Canvas
+    $sparks.Width = $sz; $sparks.Height = $sz; $sparks.IsHitTestVisible = $false
+    $bolts = @(for ($k = 0; $k -lt 8; $k++) {
+        $b = New-Object Windows.Shapes.Path
+        $b.Stroke = New-Brush '#FFFFFF'; $b.StrokeThickness = 1.3; $b.StrokeLineJoin = 'Bevel'
+        $b.Effect = New-Glow '#FFFFFF' 8 1; $b.Opacity = 0
+        [void]$sparks.Children.Add($b); $b
+    })
+    [void]$ring.Children.Add($sparks)
+    $gauge | Add-Member -NotePropertyMembers @{ LapArcs = $arcs; Bolts = $bolts; Sparks = $sparks }
+}
+function Get-FpsLap([double]$f) { [int][math]::Min($FpsMaxLap, [math]::Floor([math]::Max(0, $f - 0.001) / $FpsLap) + 1) }
+function Update-FpsVisual($gauge) {
+    $f = [math]::Max(0, $gauge.Disp)
+    $p1 = [math]::Min(100, $f / $FpsLap * 100)
+    $gauge.Arc.Data = Get-LapGeometry $gauge.C $gauge.R $p1
+    for ($k = 0; $k -lt $gauge.LapArcs.Count; $k++) {
+        $pk = [math]::Max(0, [math]::Min(100, ($f - ($k + 1) * $FpsLap) / $FpsLap * 100))
+        $gauge.LapArcs[$k].Data = Get-LapGeometry $gauge.C $gauge.R $pk
+    }
+    $col = Get-LoadColor (100 - $p1)     # first lap: crimson at a crawl, calm teal at a full 60
+    $gauge.Brush.Color = $col; $gauge.Glow.Color = $col
+    $gauge.Value.Text = if ($gauge.HasValue) { '{0:0}' -f $f } else { '—' }
+}
+# a jagged lightning bolt leaping off the ring at angle $ang (radians)
+function New-BoltGeometry([double]$c, [double]$r, [double]$ang, [double]$len) {
+    $dir = if ($rndE.Next(3) -eq 0) { -1 } else { 1 }        # mostly outward, sometimes inward
+    $sb = New-Object System.Text.StringBuilder
+    $rad = $r; $a = $ang
+    [void]$sb.Append([string]::Format($Inv, 'M {0:0.0},{1:0.0}', ($c + $rad * [math]::Sin($a)), ($c - $rad * [math]::Cos($a))))
+    for ($k = 0; $k -lt 4; $k++) {
+        $rad += $dir * $len / 4
+        $a += ($rndE.NextDouble() - 0.5) * 0.22
+        [void]$sb.Append([string]::Format($Inv, ' L {0:0.0},{1:0.0}', ($c + $rad * [math]::Sin($a)), ($c - $rad * [math]::Cos($a))))
+    }
+    [Windows.Media.Geometry]::Parse($sb.ToString())
+}
+# status text per mysticism level; {0} = lightning glyphs (more each lap), {1} = lap number
+$ZapText = @('OVERCLOCK  x{1}', '{0} OVERCLOCKED {0}  x{1}', '{0} OVERCLOCKED {0}  x{1}', '{0} THE TEMPO IS OVERCHARGED {0}  x{1}',
+             '{0} PIXIE LIGHTNING {0}  x{1}', '{0} MANA SURGE {0}  x{1}')
+function Update-Electric([double]$t, [int]$lvl) {
+    $g = $Dials.Fps
+    $over = $g.HasValue -and $g.Disp -gt $FpsLap
+    if (-not $over) {
+        if ($ui.Zap.Visibility -ne 'Collapsed') {
+            $ui.Zap.Visibility = 'Collapsed'
+            foreach ($b in $g.Bolts) { $b.Opacity = 0 }
+            foreach ($a in $g.LapArcs) { $a.Opacity = 1 }
+        }
+        return
+    }
+    $lap = Get-FpsLap $g.Disp
+    $spec = $OverLaps[$lap - 2]
+    $lapCol = New-Color $spec.C
+    $txt = $ZapText[$lvl] -f ('⚡' * ($lap - 1)), $lap
+    if ($ui.Zap.Text -ne $txt) { $ui.Zap.Text = $txt }
+    $ui.Zap.Visibility = 'Visible'
+    $ui.Zap.Effect.Color = $lapCol
+    $zt = $ui.Zap.RenderTransform
+    if ($lvl -eq 0) {     # Mundane: the status still shows in the lap colour, without the crackle
+        $ui.Zap.Foreground.Color = $lapCol; $ui.Zap.Opacity = 1; $zt.X = 0; $ui.Zap.Effect.Opacity = 0
+        foreach ($b in $g.Bolts) { $b.Opacity = 0 }
+        return
+    }
+    # the status crackles: flickers, jitters, and flashes between the lap colour and white
+    $ui.Zap.Effect.Opacity = 1
+    $ui.Zap.Opacity = if ($rndE.NextDouble() -lt 0.08) { 0.25 } else { 0.7 + 0.3 * $rndE.NextDouble() }
+    $zt.X = ($rndE.NextDouble() - 0.5) * 1.2 * ($lap - 1)
+    $ui.Zap.Foreground.Color = if ($rndE.NextDouble() -lt 0.25) { [Windows.Media.Colors]::White } else { $lapCol }
+    $ui.Zap.Effect.BlurRadius = 8 + 14 * $rndE.NextDouble()
+    $top = $g.LapArcs[$lap - 2]
+    $top.Opacity = 0.65 + 0.35 * $rndE.NextDouble()
+    # lightning in the lap colour leaps off the ring; one bolt likes to ride the tip of the current lap
+    $head = if ($g.Disp -ge $FpsMaxLap * $FpsLap) { $rndE.NextDouble() * 2 * [math]::PI } else { (($g.Disp % $FpsLap) / $FpsLap) * 2 * [math]::PI }
+    $chance = [math]::Min(0.9, @(0, 0.12, 0.25, 0.35, 0.35, 0.6)[$lvl] * (0.6 + 0.4 * ($lap - 1)))
+    for ($k = 0; $k -lt $g.Bolts.Count; $k++) {
+        $b = $g.Bolts[$k]
+        if ($k -lt 2 + 2 * ($lap - 1) -and $rndE.NextDouble() -lt $chance) {
+            $ang = if ($k -eq 0) { $head } else { $rndE.NextDouble() * 2 * [math]::PI }
+            $b.Data = New-BoltGeometry $g.C $g.R $ang (9 + $rndE.NextDouble() * 6 + 2.5 * $lap)
+            $b.Stroke.Color = if ($rndE.Next(3) -eq 0) { [Windows.Media.Colors]::White } else { New-Color $spec.Bolt }
+            $b.Effect.Color = $lapCol
+            $b.Opacity = 1
+        } else { $b.Opacity *= 0.5 }
+    }
+}
+
 function Update-GaugeVisual($gauge) {
+    if ($gauge.Kind -eq 'fps') { Update-FpsVisual $gauge; return }
     $gauge.Arc.Data = Get-ArcGeometry $gauge.C $gauge.R $gauge.Disp
     $col = Get-LoadColor $gauge.Disp
     $gauge.Brush.Color = $col; $gauge.Glow.Color = $col
@@ -788,7 +1089,7 @@ function Push-History($gauge, [double]$v) {
     Update-Bars $gauge
 }
 function Update-AltForms($gauge, [double]$t) {
-    $p = [math]::Max(0, [math]::Min(100, $gauge.Disp)); $c = $gauge.C
+    $p = [math]::Max(0, [math]::Min(100, (Get-GaugePct $gauge $gauge.Disp))); $c = $gauge.C
     if ($gauge.Form -eq 2 -or $gauge.Layers[2].Opacity -gt 0) { $gauge.Pie.Data = Get-PieGeometry $c $gauge.R $p }
     if ($gauge.Form -eq 3 -or $gauge.Layers[3].Opacity -gt 0) {
         $ro = $gauge.RO; $y0 = $c + $ro - 2 * $ro * $p / 100
@@ -938,6 +1239,14 @@ for ($i = 0; $i -lt $gpuCount; $i++) {
     [void]$ui.GpuRow.Children.Add($gg.Root)
     $Dials.Gpu += $gg
 }
+
+# FPS of the game / app in the foreground. With one GPU it sits beside it; with more it gets its own row.
+$Dials.Fps = New-Gauge @('FPS', 'TEMPO  ·  fps', 'TEMPO  ·  fps', 'THE TEMPO', 'THE FAIRY WALTZ', 'ZOOM!!') 116 9
+$Dials.Fps.Kind = 'fps'
+Add-FpsParts $Dials.Fps
+if ($gpuCount -eq 1) { $ui.GpuRow.Columns = 2; [void]$ui.GpuRow.Children.Add($Dials.Fps.Root) }
+else { [void]$ui.FpsRow.Children.Add($Dials.Fps.Root) }
+$ui.Zap.Foreground = New-Brush '#9FF4FF'
 
 # temperature chips
 $script:AllChips = New-Object System.Collections.ArrayList
@@ -1258,7 +1567,7 @@ function Set-Layout([bool]$h) {
         & $place $ui.CoreBlock 1 0 1 0 0
         & $place $ui.GpuBlock  1 1 1 22 0
         & $place $ui.InfoBlock 1 2 1 22 0
-        & $place $ui.Status    2 0 3 0 10
+        & $place $ui.StatusBlock 2 0 3 0 10
         $ui.CoreHeader.Visibility = 'Visible'
         $ui.Frame.Width = $HorizontalWidth
     } else {
@@ -1266,7 +1575,7 @@ function Set-Layout([bool]$h) {
         & $place $ui.CoreBlock 1 0 3 0 0
         & $place $ui.GpuBlock  2 0 3 0 0
         & $place $ui.InfoBlock 3 0 3 0 0
-        & $place $ui.Status    4 0 3 0 10
+        & $place $ui.StatusBlock 4 0 3 0 10
         $ui.CoreHeader.Visibility = 'Collapsed'
         $ui.Frame.Width = $VerticalWidth
     }
@@ -1364,13 +1673,27 @@ $miData = New-Object Windows.Controls.MenuItem; $miData.Header = 'Open stats fol
 $miData.Add_Click({ Start-Process explorer.exe $AppDir })
 $miClose = New-Object Windows.Controls.MenuItem; $miClose.Header = 'Dismiss the spirits (close)'
 $miClose.Add_Click({ $win.Close() })
-foreach ($m in $miMyst, $miHoriz, $miAbs, $miSize, $miTop, $miStart, $miData) { [void]$menu.Items.Add($m) }
+$miFps = New-Object Windows.Controls.MenuItem; $miFps.Header = 'Game FPS'
+$miDemo = New-Object Windows.Controls.MenuItem; $miDemo.Header = 'Preview overclock (demo sweep 0-320)'; $miDemo.IsCheckable = $true
+$miDemo.Add_Click({ $script:DemoOn = $miDemo.IsChecked; $script:DemoStart = $script:Clock.Elapsed.TotalSeconds })
+$miUnlock = New-Object Windows.Controls.MenuItem; $miUnlock.Header = 'Unlock game FPS (asks for admin once, then sign out/in)'
+$miUnlock.Add_Click({
+    # adds this user to the built-in "Performance Log Users" group (SID S-1-5-32-559), which may start frame traces
+    $cmd = "Add-LocalGroupMember -SID 'S-1-5-32-559' -Member '$env:USERDOMAIN\$env:USERNAME' -ErrorAction SilentlyContinue"
+    try {
+        Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', $cmd
+        $ui.Status.Text = 'FPS unlock requested: sign out and back in, then reopen the widget'
+    } catch { $ui.Status.Text = 'FPS unlock cancelled' }
+})
+$miFps.Add_SubmenuOpened({ $miUnlock.Visibility = if ($script:FpsError) { 'Visible' } else { 'Collapsed' } })
+[void]$miFps.Items.Add($miDemo); [void]$miFps.Items.Add($miUnlock)
+foreach ($m in $miMyst, $miHoriz, $miAbs, $miFps, $miSize, $miTop, $miStart, $miData) { [void]$menu.Items.Add($m) }
 [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
 [void]$menu.Items.Add($miClose)
 $win.ContextMenu = $menu
 
 # ---------------------------------------------------------------- start the collector
-$sync = [hashtable]::Synchronized(@{ Stop = $false; Stats = $null; Error = $null })
+$sync = [hashtable]::Synchronized(@{ Stop = $false; Stats = $null; Error = $null; Fps = $null })
 $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
 $ps = [powershell]::Create(); $ps.Runspace = $rs
 [void]$ps.AddScript($Collector.ToString()).AddArgument($sync).AddArgument(@($Gpus)).AddArgument($StatsPath).AddArgument($false)
@@ -1417,7 +1740,7 @@ function Update-FromStats($s) {
     $ui.NetA.Text = [char]0x2193 + ' ' + (Format-Rate $s.network.recvBytesPerSec)
     $ui.NetB.Text = [char]0x2191 + ' ' + (Format-Rate $s.network.sentBytesPerSec)
 
-    foreach ($gauge in $script:Gauges) { Push-History $gauge $gauge.Target }
+    foreach ($gauge in $script:Gauges) { Push-History $gauge (Get-GaugePct $gauge $gauge.Target) }
 
     $lvl = $script:Level
     if ($lvl -ge 3 -and [DateTime]::Now -ge $script:NextOmen) {
@@ -1495,6 +1818,67 @@ $animTimer.Add_Tick({
             $ui.Shell.Effect.Color = Get-HueColor ($t * 160 + 60) 0.8 1
         }
         if ($lvl -ge 3) { Update-Particles $t $dt }
+        Update-Electric $t $lvl
+    } catch { Write-UiError $_ }
+})
+
+# FPS: once a second, read the present rate of whichever process owns the foreground window
+$script:FpsError = $null; $script:DemoOn = $false; $script:FrameTick = 0; $script:DemoStart = 0.0; $script:PidNames = @{}
+try { $script:FpsError = [ArcaneFps]::Start() } catch { $script:FpsError = "$_" }
+function Get-PidName([int]$procId) {
+    if (-not $script:PidNames.ContainsKey($procId)) {
+        $n = "pid $procId"
+        try { $n = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch {}
+        if ($script:PidNames.Count -gt 200) { $script:PidNames.Clear() }
+        $script:PidNames[$procId] = $n
+    }
+    $script:PidNames[$procId]
+}
+$fpsTimer = New-Object Windows.Threading.DispatcherTimer
+$fpsTimer.Interval = [TimeSpan]::FromMilliseconds(1000)
+$fpsTimer.Add_Tick({
+    try {
+        $g = $Dials.Fps
+        if ($script:DemoOn) {        # preview: sweep 0 -> 320 -> 0 over 30 s to show all five laps
+            $fpsTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+            $ph = ($script:Clock.Elapsed.TotalSeconds - $script:DemoStart) % 30
+            $g.HasValue = $true; $g.Target = if ($ph -lt 15) { $ph / 15 * 320 } else { (30 - $ph) / 15 * 320 }
+            $g.Sub.Text = 'demo'; $g.Label.ToolTip = 'FPS preview sweep (right-click > Game FPS to stop)'
+            return
+        }
+        $fpsTimer.Interval = [TimeSpan]::FromMilliseconds(1000)
+        if (-not $script:FpsError -and [ArcaneFps]::Running) {
+            [ArcaneFps]::Sample()
+            $fp = [ArcaneFps]::ForegroundPid()
+            $name = Get-PidName $fp
+            # A game (or any app that draws itself) in front: its own presents. Otherwise, like the Legion
+            # overlay: how often the screen is actually redrawn (flips issued by DWM, the desktop compositor).
+            $rate = [ArcaneFps]::RateOf($fp); $src = $fp; $kind = 'app'
+            if ($rate -lt 1) {   # apps like Claude/Chrome draw from a helper process with the same name
+                foreach ($pr in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+                    $r = [ArcaneFps]::RateOf($pr.Id); if ($r -gt $rate) { $rate = $r; $src = $pr.Id }
+                }
+            }
+            if ($rate -lt 1) {
+                if (-not $script:DwmPid -or -not (Get-Process -Id $script:DwmPid -ErrorAction SilentlyContinue)) {
+                    $script:DwmPid = (Get-Process dwm -ErrorAction SilentlyContinue | Select-Object -First 1).Id
+                }
+                if ($script:DwmPid) { $rate = [ArcaneFps]::FlipRateOf($script:DwmPid); $src = $script:DwmPid; $kind = 'desktop' }
+            }
+            $shown = if ($kind -eq 'desktop') { 'desktop' } elseif ($name.Length -gt 12) { $name.Substring(0, 12) } else { $name }
+            $g.HasValue = $true; $g.Target = $rate; $g.Sub.Text = $shown
+            $g.Label.ToolTip = "{0}: {1:0.0} frames per second ({2})`nlaps: 0-60, then yellow, orange, red, purple to 300" -f $shown, $rate, $(if ($kind -eq 'desktop') { "screen redraws; front window '$name' draws nothing itself" } else { "pid $src" })
+            $sync.Fps = [ordered]@{ value = [math]::Round($rate, 1); kind = $kind; process = $name; pid = $src; source = 'ETW present/flip events'
+                                     kernelWide = [ArcaneFps]::WideKernel; flipEvents = [ArcaneFps]::FlipEvents }
+        } else {
+            $why = if ($script:FpsError) { $script:FpsError } else { 'the frame trace stopped' }
+            $g.HasValue = $false; $g.Target = 0; $g.Sub.Text = 'locked'
+            $g.Label.ToolTip = "Game FPS unavailable: $why`nIf you already unlocked it, sign out and back in (or run the widget as administrator)."
+            $sync.Fps = [ordered]@{ value = $null; error = $why }
+            # retry every 15 s (e.g. the widget was restarted with more rights, or a stale trace was cleared)
+            $script:FrameTick++
+            if ($script:FrameTick % 15 -eq 0) { try { $script:FpsError = [ArcaneFps]::Start() } catch { $script:FpsError = "$_" } }
+        }
     } catch { Write-UiError $_ }
 })
 
@@ -1502,11 +1886,13 @@ Set-Mysticism $startLevel
 Set-Layout $startH
 Set-Abstract $startAbs
 Update-Aspect
-$dataTimer.Start(); $animTimer.Start()
+if ($FpsDemo) { $script:DemoOn = $true; $miDemo.IsChecked = $true }
+$dataTimer.Start(); $animTimer.Start(); $fpsTimer.Start()
 
 $win.Add_Closing({
     $sync.Stop = $true
-    $dataTimer.Stop(); $animTimer.Stop()
+    $dataTimer.Stop(); $animTimer.Stop(); $fpsTimer.Stop()
+    try { [ArcaneFps]::Stop() } catch {}
     try { @{ Left = $win.Left; Top = $win.Top; Scale = $script:Scale; Topmost = $win.Topmost; Mysticism = $script:Level
                 Horizontal = $script:IsHorizontal; Abstract = $script:IsAbstract } | ConvertTo-Json | Set-Content -Path $SettingsPath -Encoding UTF8 } catch {}
 })
