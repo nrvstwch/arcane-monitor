@@ -965,10 +965,33 @@ function Add-FpsParts($gauge) {
         $b.Effect = New-Glow '#FFFFFF' 8 1; $b.Opacity = 0
         [void]$sparks.Children.Add($b); $b
     })
-    [void]$ring.Children.Add($sparks)
-    $gauge | Add-Member -NotePropertyMembers @{ LapArcs = $arcs; Bolts = $bolts; Sparks = $sparks }
+    # lightning lives on its own layer above every shape (not inside the ring), so it shows in abstract mode too
+    $gauge.Grid.Children.Insert($gauge.Grid.Children.Count - 1, $sparks)    # under the number in the centre
+
+    # abstract shapes get their own brushes: the current lap's colour, and the previous lap's for the vessel
+    $alt = New-Object Windows.Media.SolidColorBrush (Get-LoadColor 0)
+    $prevB = New-Object Windows.Media.SolidColorBrush (Get-LoadColor 0)
+    $prevDim = New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromArgb(90, 95, 242, 224))
+    foreach ($rc in $gauge.BarRects) { $rc.Fill = $alt }
+    $gauge.Pie.Fill = $alt; $gauge.OrbFill.Fill = $alt
+    foreach ($el in @($gauge.Layers[2].Children) + @($gauge.Layers[3].Children)) {
+        if ($el -is [Windows.Shapes.Ellipse] -and $el.Stroke -eq $gauge.Brush) { $el.Stroke = $prevB }    # pie rim, orb rim
+    }
+    $gauge | Add-Member -NotePropertyMembers @{ LapArcs = $arcs; Bolts = $bolts; Sparks = $sparks; AltBrush = $alt; PrevBrush = $prevB; PrevDim = $prevDim }
 }
 function Get-FpsLap([double]$f) { [int][math]::Min($FpsMaxLap, [math]::Floor([math]::Max(0, $f - 0.001) / $FpsLap) + 1) }
+# lap number, how full the current lap is (0-100), its colour, and the colour of the lap before it
+function Get-FpsLapInfo([double]$f) {
+    $f = [math]::Max(0, $f)
+    $lap = Get-FpsLap $f
+    $pct = if ($f -ge $FpsMaxLap * $FpsLap) { 100 } else { [math]::Min(100, ($f - ($lap - 1) * $FpsLap) / $FpsLap * 100) }
+    if ($lap -eq 1) { $col = Get-LoadColor (100 - $pct); $prev = $col }
+    else {
+        $col = New-Color $OverLaps[$lap - 2].C
+        $prev = if ($lap -eq 2) { Get-LoadColor 0 } else { New-Color $OverLaps[$lap - 3].C }
+    }
+    @{ Lap = $lap; Pct = $pct; Color = $col; Prev = $prev }
+}
 function Update-FpsVisual($gauge) {
     $f = [math]::Max(0, $gauge.Disp)
     $p1 = [math]::Min(100, $f / $FpsLap * 100)
@@ -1085,9 +1108,16 @@ function Set-Form($gauge, [int]$form, [bool]$instant = $false) {
 }
 function Update-Bars($gauge) {
     $n = $gauge.BarRects.Count; $h = $gauge.Hist; $cnt = $h.Count
+    $isFps = $gauge.Kind -eq 'fps'
     for ($k = 0; $k -lt $n; $k++) {
         $idx = $cnt - $n + $k
-        $v = if ($idx -ge 0) { [math]::Max(0, [math]::Min(100, $h[$idx])) } else { 0 }
+        if ($isFps) {      # each bar refills per lap and wears the colour of the lap its reading was in
+            $li = Get-FpsLapInfo $(if ($idx -ge 0) { $h[$idx] * $FpsLap / 100 } else { 0 })
+            $v = $li.Pct
+            $gauge.BarRects[$k].Fill = New-Object Windows.Media.SolidColorBrush $li.Color
+        } else {
+            $v = if ($idx -ge 0) { [math]::Max(0, [math]::Min(100, $h[$idx])) } else { 0 }
+        }
         $bh = [math]::Max(1.5, $v / 100 * $gauge.BarMax)
         $gauge.BarRects[$k].Height = $bh
         [Windows.Controls.Canvas]::SetTop($gauge.BarRects[$k], $gauge.BarBase - $bh)
@@ -1099,6 +1129,7 @@ function Push-History($gauge, [double]$v) {
     Update-Bars $gauge
 }
 function Update-AltForms($gauge, [double]$t) {
+    if ($gauge.Kind -eq 'fps') { Update-FpsAltForms $gauge $t; return }
     $p = [math]::Max(0, [math]::Min(100, (Get-GaugePct $gauge $gauge.Disp))); $c = $gauge.C
     if ($gauge.Form -eq 2 -or $gauge.Layers[2].Opacity -gt 0) { $gauge.Pie.Data = Get-PieGeometry $c $gauge.R $p }
     if ($gauge.Form -eq 3 -or $gauge.Layers[3].Opacity -gt 0) {
@@ -1118,6 +1149,34 @@ function Update-AltForms($gauge, [double]$t) {
         $gauge.Lit = $lit
     }
     foreach ($ag in $gauge.AltGlows) { $ag.Color = $gauge.Brush.Color }
+}
+# FPS gauge in abstract mode: every shape refills from empty on each lap, in that lap's colour;
+# the vessel (pie rim, orb rim, unlit rays) keeps the previous lap's colour so you can see it lapped
+function Update-FpsAltForms($gauge, [double]$t) {
+    $li = Get-FpsLapInfo $gauge.Disp; $p = $li.Pct; $c = $gauge.C
+    $gauge.AltBrush.Color = $li.Color
+    $gauge.PrevBrush.Color = $li.Prev
+    if ($gauge.Form -eq 2 -or $gauge.Layers[2].Opacity -gt 0) { $gauge.Pie.Data = Get-PieGeometry $c $gauge.R $p }
+    if ($gauge.Form -eq 3 -or $gauge.Layers[3].Opacity -gt 0) {
+        $ro = $gauge.RO; $y0 = $c + $ro - 2 * $ro * $p / 100
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append([string]::Format($Inv, 'M {0:0.0},{1:0.0}', ($c - $ro), ($c + $ro)))
+        for ($k = 0; $k -le 12; $k++) {
+            $x = $c - $ro + $k * $ro / 6
+            [void]$sb.Append([string]::Format($Inv, ' L {0:0.0},{1:0.0}', $x, ($y0 + 2.6 * [math]::Sin($x * 0.11 + $t * (3.2 + $li.Lap)))))
+        }
+        [void]$sb.Append([string]::Format($Inv, ' L {0:0.0},{1:0.0} Z', ($c + $ro), ($c + $ro)))
+        $gauge.OrbFill.Data = [Windows.Media.Geometry]::Parse($sb.ToString())
+    }
+    $lit = [int][math]::Round($p / 100 * $gauge.SunLines.Count)
+    $key = $lit + 100 * $li.Lap
+    if ($key -ne $gauge.Lit) {
+        $unlit = if ($li.Lap -gt 1) { $gauge.PrevDim } else { $gauge.Dim }
+        $gauge.PrevDim.Color = [Windows.Media.Color]::FromArgb(90, $li.Prev.R, $li.Prev.G, $li.Prev.B)
+        for ($k = 0; $k -lt $gauge.SunLines.Count; $k++) { $gauge.SunLines[$k].Stroke = if ($k -lt $lit) { $gauge.AltBrush } else { $unlit } }
+        $gauge.Lit = $key
+    }
+    foreach ($ag in $gauge.AltGlows) { $ag.Color = $li.Color }
 }
 
 # Sparkline: two glowing traces with a soft fill (sqrt scale so small flows still show)
