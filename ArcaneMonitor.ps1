@@ -569,6 +569,16 @@ public static class ArcaneFps {
     public static bool WideKernel { get { return Wide; } }
     // screen redraws per second: flips issued by DWM (the desktop compositor)
     public static double FlipRateOf(int pid) { lock (Gate) { double r; return FlipRates.TryGetValue(pid, out r) ? r : 0; } }
+    // busiest presenters as "pid=rate" pairs (for the stats file, to compare against other overlays)
+    public static string[] Top(int n) {
+        lock (Gate) {
+            var list = new List<KeyValuePair<int, double>>(Rates);
+            list.Sort((a, b) => b.Value.CompareTo(a.Value));
+            var r = new List<string>();
+            for (int i = 0; i < list.Count && i < n; i++) if (list[i].Value >= 1) r.Add(list[i].Key + "=" + list[i].Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
+            return r.ToArray();
+        }
+    }
     public static double RateOf(int pid) { lock (Gate) { double r; return Rates.TryGetValue(pid, out r) ? r : 0; } }
     public static int ForegroundPid() { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return (int)pid; }
 }
@@ -1865,11 +1875,15 @@ $fpsTimer.Add_Tick({
                 }
                 if ($script:DwmPid) { $rate = [ArcaneFps]::FlipRateOf($script:DwmPid); $src = $script:DwmPid; $kind = 'desktop' }
             }
+            if (-not $script:DwmPid) { $script:DwmPid = (Get-Process dwm -ErrorAction SilentlyContinue | Select-Object -First 1).Id }
             $shown = if ($kind -eq 'desktop') { 'desktop' } elseif ($name.Length -gt 12) { $name.Substring(0, 12) } else { $name }
             $g.HasValue = $true; $g.Target = $rate; $g.Sub.Text = $shown
             $g.Label.ToolTip = "{0}: {1:0.0} frames per second ({2})`nlaps: 0-60, then yellow, orange, red, purple to 300" -f $shown, $rate, $(if ($kind -eq 'desktop') { "screen redraws; front window '$name' draws nothing itself" } else { "pid $src" })
             $sync.Fps = [ordered]@{ value = [math]::Round($rate, 1); kind = $kind; process = $name; pid = $src; source = 'ETW present/flip events'
-                                     kernelWide = [ArcaneFps]::WideKernel; flipEvents = [ArcaneFps]::FlipEvents }
+                                     kernelWide = [ArcaneFps]::WideKernel; flipEvents = [ArcaneFps]::FlipEvents
+                                     # every app's own draw rate and the screen's redraw rate, for comparing with other FPS overlays
+                                     desktopFps = $(if ($script:DwmPid) { [math]::Round([ArcaneFps]::FlipRateOf($script:DwmPid), 1) } else { $null })
+                                     topApps = @(foreach ($e in [ArcaneFps]::Top(6)) { $kv = $e -split '='; [ordered]@{ process = (Get-PidName ([int]$kv[0])); pid = [int]$kv[0]; fps = [double]$kv[1] } }) }
         } else {
             $why = if ($script:FpsError) { $script:FpsError } else { 'the frame trace stopped' }
             $g.HasValue = $false; $g.Target = 0; $g.Sub.Text = 'locked'
